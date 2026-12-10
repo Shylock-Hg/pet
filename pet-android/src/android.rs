@@ -121,9 +121,14 @@ fn android_main(app: AndroidApp) {
         .and_then(|path| load_pet(path).ok().flatten())
         .unwrap_or_else(|| Pet::new("Mochi", now));
     pet.tick(now);
-    let notifier = Notifier::new(SoundConfig::from_env());
-    let service =
-        Arc::new(Service::new(pet).with_notifier(move |alert| notifier.ring(alert.severity)));
+    let notifier = Arc::new(Notifier::new(SoundConfig::from_env()));
+    let ring_notifier = Arc::clone(&notifier);
+    let confirm_notifier = Arc::clone(&notifier);
+    let service = Arc::new(
+        Service::new(pet)
+            .with_notifier(move |alert| ring_notifier.ring_alert(alert))
+            .with_dismiss_notifier(move |alert| confirm_notifier.confirm(&alert.id)),
+    );
 
     // `adb forward tcp:47831 tcp:47831` lets a host script reach the app's
     // loopback server, and other apps on the device can use the same API.

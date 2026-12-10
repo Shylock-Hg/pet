@@ -66,8 +66,9 @@ are stripped; newlines and tabs are preserved. Long values are truncated with
 an ellipsis. A `url` with another scheme (for example `file:` or `javascript:`)
 is rejected with `422 Unprocessable Entity`.
 
-A frontend with sound enabled also plays a short severity-specific chime when
-the alert is accepted. Sound is a local frontend setting (`PET_SOUND`,
+A frontend with sound enabled also rings a severity-specific chime when the
+alert is accepted. The chime repeats for up to 30 seconds and stops early when
+the alert is dismissed. Sound is a local frontend setting (`PET_SOUND`,
 `PET_SOUND_VOLUME`, or `--no-sound`) and does not change the HTTP response.
 
 ### Other accepted bodies

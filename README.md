@@ -137,7 +137,8 @@ See [docs/protocol.md](docs/protocol.md) for full examples and response codes.
 
 ## Alert sounds
 
-New alerts ring a short synthesised chime. The notes differ by severity: a
+New alerts ring a synthesised chime repeatedly for up to 30 seconds, or until
+the alert is confirmed by dismissing it. The notes differ by severity: a
 two-note chime for `info`, an ascending triad for `success`, a double beep for
 `warning`, and a descending three-note phrase for `error`. Sounds are rendered
 in-process as 16-bit PCM and played on a background thread, so a busy or missing
@@ -149,7 +150,7 @@ AAudio through the NDK. Both paths work without bundled sound files or Java
 code.
 
 Disable alert sounds with `--no-sound` or `PET_SOUND=0`. `PET_SOUND_VOLUME`
-accepts `0.0`–`1.0` (default `0.55`).
+accepts `0.0`–`1.0` (default `0.9`).
 
 ## Configuration
 
@@ -165,7 +166,7 @@ Environment variables are shared by the desktop app and daemon:
 | `PET_API_TOKEN` | unset | optional bearer token |
 | `PET_CORS` | `1` | set `0` to omit CORS headers |
 | `PET_SOUND` | `1` | set `0` to disable alert chimes |
-| `PET_SOUND_VOLUME` | `0.55` | chime volume, `0.0`–`1.0` |
+| `PET_SOUND_VOLUME` | `0.9` | chime volume, `0.0`–`1.0` |
 | `PET_URL` | `http://127.0.0.1:47831` | `petctl` target |
 | `PET_NO_STATE` | unset | set `1` to disable persistence in `petd` |
 

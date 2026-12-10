@@ -92,9 +92,11 @@ also talk to a small proxy if needed.
 
 ### Alert sounds
 
-`pet-audio` synthesises a short mono PCM chime in Rust; no sound assets need to
+`pet-audio` synthesises a mono PCM chime in Rust; no sound assets need to
 be installed. `Service::with_notifier` invokes a callback after a validated alert
-is queued, and each frontend hands that alert to `Notifier::ring`. The notifier
+is queued, and each frontend hands that alert to `Notifier::ring_alert`. The
+notifier repeats the chime for up to 30 seconds until `Service` reports the alert
+as dismissed, then fires `with_dismiss_notifier` so playback stops early. It
 throttles bursts and plays on a background thread, so neither the Wayland event
 loop nor the HTTP request thread waits for audio.
 
@@ -149,8 +151,9 @@ layers are ready for that next step.
 - `pet-server`: real loopback HTTP requests for health, create/list/dismiss,
   plain text, bare JSON, form links, URL rejection, interactions, auth, error
   paths, and alert notifiers.
-- `pet-audio`: deterministic chime synthesis, volume scaling, native playback
-  bindings, and silent/disabled notifier behaviour.
+- `pet-audio`: deterministic chime synthesis, volume scaling, repeated
+  unconfirmed ringtones, cancellation, native playback bindings, and
+  silent/disabled notifier behaviour.
 - `pet-client`: end-to-end client against an ephemeral server.
 - Manual/smoke: desktop app under Xvfb, Android `cargo check` for the target,
   and `petd` + `petctl` end-to-end including persistence on Ctrl-C.

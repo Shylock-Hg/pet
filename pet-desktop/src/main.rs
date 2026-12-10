@@ -159,9 +159,14 @@ fn run() -> Result<(), String> {
 
     let mut sound_config = SoundConfig::from_env();
     sound_config.enabled &= options.sound;
-    let notifier = Notifier::new(sound_config);
-    let service =
-        Arc::new(Service::new(pet).with_notifier(move |alert| notifier.ring(alert.severity)));
+    let notifier = Arc::new(Notifier::new(sound_config));
+    let ring_notifier = Arc::clone(&notifier);
+    let confirm_notifier = Arc::clone(&notifier);
+    let service = Arc::new(
+        Service::new(pet)
+            .with_notifier(move |alert| ring_notifier.ring_alert(alert))
+            .with_dismiss_notifier(move |alert| confirm_notifier.confirm(&alert.id)),
+    );
     let server = if options.no_http {
         None
     } else {

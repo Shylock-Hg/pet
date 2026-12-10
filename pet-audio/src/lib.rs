@@ -1,27 +1,38 @@
-//! Small alert chime used by the desktop, daemon and Android frontends.
+//! Small alert ringtone used by the desktop, daemon and Android frontends.
 //!
 //! The waveform is synthesised in Rust and rendered as mono 16-bit PCM.  On
 //! Linux it is played through the `alsa` crate; Android uses the NDK AAudio
-//! API.  Playback happens on a background thread so an alert never stalls the
-//! UI or HTTP thread, and no external player program is spawned.
+//! API.  A chime repeats for up to 30 seconds while its alert is unconfirmed,
+//! and stops as soon as the alert is dismissed.  Playback happens on a
+//! background thread so an alert never stalls the UI or HTTP thread, and no
+//! external player program is spawned.
 
-use pet_core::Severity;
+use pet_core::{Alert, Severity};
+use std::collections::HashMap;
 use std::env;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Sample rate used by the generated chime and the native output streams.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Default playback volume, as a fraction of full scale.
-pub const DEFAULT_VOLUME: f32 = 0.55;
+pub const DEFAULT_VOLUME: f32 = 0.9;
+/// How long an unconfirmed alert keeps ringing.  Dismissing the alert stops it
+/// early; if nobody confirms it, the ringtone stops automatically after this
+/// much time.
+pub const RING_DURATION: Duration = Duration::from_secs(30);
+/// Pause between repeats of the chime while an alert is unconfirmed.
+pub const RING_REPEAT_INTERVAL: Duration = Duration::from_millis(1_200);
 /// Do not start another chime while a previous one is still starting.  This
 /// keeps a burst of alerts from producing a pile of overlapping sounds.
 const MIN_RING_INTERVAL: Duration = Duration::from_millis(160);
+/// While waiting to repeat, check often enough that confirmation feels instant.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ATTACK_SECONDS: f64 = 0.006;
 const RELEASE_SECONDS: f64 = 0.035;
-const NOTE_AMPLITUDE: f64 = 0.35;
+const NOTE_AMPLITUDE: f64 = 0.55;
 
 /// Runtime configuration for alert sounds.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,12 +84,25 @@ fn parse_bool(value: &str, default: bool) -> bool {
     }
 }
 
-/// Plays an alert chime when asked.  Cheap to clone through an `Arc` and safe
-/// to call from the HTTP request thread.
+/// Plays an alert ringtone when asked.  Cheap to share through an `Arc` and
+/// safe to call from the HTTP request thread.
 #[derive(Debug)]
 pub struct Notifier {
     config: SoundConfig,
-    last_ring: Mutex<Option<Instant>>,
+    state: Arc<Mutex<RingState>>,
+    next_token: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+struct RingSession {
+    token: u64,
+    stop: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Default)]
+struct RingState {
+    last_ring: Option<Instant>,
+    active: HashMap<String, RingSession>,
 }
 
 impl Notifier {
@@ -89,7 +113,8 @@ impl Notifier {
     pub fn new(config: SoundConfig) -> Self {
         Self {
             config,
-            last_ring: Mutex::new(None),
+            state: Arc::new(Mutex::new(RingState::default())),
+            next_token: AtomicU64::new(0),
         }
     }
 
@@ -97,34 +122,148 @@ impl Notifier {
         &self.config
     }
 
-    /// Play a chime for the given severity without blocking the caller.
+    /// Start an unconfirmed ringtone for the given severity.  Use
+    /// [`Notifier::confirm_all`] to stop it, or [`Notifier::ring_alert`] when
+    /// the alert id is available so a single alert can be confirmed.
     pub fn ring(&self, severity: Severity) {
+        self.start_ring(String::new(), severity);
+    }
+
+    /// Start a ringtone that repeats for up to [`RING_DURATION`] until the
+    /// alert is confirmed with [`Notifier::confirm`].
+    pub fn ring_alert(&self, alert: &Alert) {
+        self.start_ring(alert.id.clone(), alert.severity);
+    }
+
+    /// Stop the ringtone for one alert.  This is safe to call for alerts that
+    /// are not ringing or have already timed out.
+    pub fn confirm(&self, alert_id: &str) {
+        let mut state = self.lock_state();
+        if let Some(session) = state.active.remove(alert_id) {
+            session.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Stop every active ringtone, for example after clearing all alerts.
+    pub fn confirm_all(&self) {
+        let mut state = self.lock_state();
+        for (_, session) in state.active.drain() {
+            session.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether an alert currently has an active ringtone.
+    pub fn is_ringing(&self, alert_id: &str) -> bool {
+        let state = self.lock_state();
+        state
+            .active
+            .get(alert_id)
+            .is_some_and(|session| !session.stop.load(Ordering::SeqCst))
+    }
+
+    /// Number of alerts whose ringtone is still active.
+    pub fn active_ring_count(&self) -> usize {
+        let state = self.lock_state();
+        state
+            .active
+            .values()
+            .filter(|session| !session.stop.load(Ordering::SeqCst))
+            .count()
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RingState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn start_ring(&self, key: String, severity: Severity) {
         if !self.config.enabled || self.config.volume <= 0.0 {
             return;
         }
-        let now = Instant::now();
+
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
         {
-            let mut last = self
+            let mut state = self.lock_state();
+            let now = Instant::now();
+            if state
                 .last_ring
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if last.is_some_and(|previous| now.duration_since(previous) < MIN_RING_INTERVAL) {
+                .is_some_and(|previous| now.duration_since(previous) < MIN_RING_INTERVAL)
+            {
                 return;
             }
-            *last = Some(now);
+            if let Some(previous) = state.active.remove(&key) {
+                previous.stop.store(true, Ordering::SeqCst);
+            }
+            state.active.insert(
+                key.clone(),
+                RingSession {
+                    token,
+                    stop: Arc::clone(&stop),
+                },
+            );
+            state.last_ring = Some(now);
         }
 
         let samples = synthesize(severity, self.config.volume);
+        let state = Arc::clone(&self.state);
+        let thread_key = key.clone();
         let spawn = thread::Builder::new()
             .name("pet-alert-ring".into())
             .spawn(move || {
-                if let Err(error) = play(&samples) {
-                    report_error_once(&error);
+                play_ring(&samples, &stop);
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state
+                    .active
+                    .get(&thread_key)
+                    .is_some_and(|session| session.token == token)
+                {
+                    state.active.remove(&thread_key);
                 }
             });
         if let Err(error) = spawn {
+            let mut state = self.lock_state();
+            if state
+                .active
+                .get(&key)
+                .is_some_and(|session| session.token == token)
+            {
+                state.active.remove(&key);
+            }
             report_error_once(&format!("could not start ring thread: {error}"));
         }
+    }
+}
+
+fn play_ring(samples: &[i16], stop: &AtomicBool) {
+    let deadline = Instant::now() + RING_DURATION;
+    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+        if let Err(error) = play(samples) {
+            report_error_once(&error);
+            return;
+        }
+        if !wait_for_next_ring(stop, deadline) {
+            return;
+        }
+    }
+}
+
+fn wait_for_next_ring(stop: &AtomicBool, deadline: Instant) -> bool {
+    let next = Instant::now() + RING_REPEAT_INTERVAL;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = Instant::now();
+        let target = next.min(deadline);
+        if now >= target {
+            return now < deadline;
+        }
+        let wait = target.duration_since(now).min(CANCEL_POLL_INTERVAL);
+        thread::sleep(wait.max(Duration::from_millis(1)));
     }
 }
 
@@ -412,6 +551,13 @@ mod tests {
     }
 
     #[test]
+    fn ring_duration_matches_the_30_second_requirement() {
+        assert_eq!(RING_DURATION, Duration::from_secs(30));
+        assert!(RING_REPEAT_INTERVAL < RING_DURATION);
+        assert!(SoundConfig::default().volume > 0.55);
+    }
+
+    #[test]
     fn config_parsing_handles_common_boolean_spellings() {
         assert!(parse_bool("yes", false));
         assert!(parse_bool("ON", false));
@@ -432,6 +578,9 @@ mod tests {
         let notifier = Notifier::new(SoundConfig::disabled());
         assert!(!notifier.config().enabled);
         notifier.ring(Severity::Error);
-        assert!(notifier.last_ring.lock().unwrap().is_none());
+        assert!(notifier.lock_state().last_ring.is_none());
+        assert_eq!(notifier.active_ring_count(), 0);
+        notifier.confirm("missing");
+        notifier.confirm_all();
     }
 }

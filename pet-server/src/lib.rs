@@ -33,6 +33,7 @@ pub struct Service {
     inner: Mutex<Inner>,
     started_at_ms: u64,
     notifier: Option<AlertNotifier>,
+    dismiss_notifier: Option<AlertNotifier>,
 }
 
 impl std::fmt::Debug for Service {
@@ -42,6 +43,7 @@ impl std::fmt::Debug for Service {
             .field("inner", &self.inner)
             .field("started_at_ms", &self.started_at_ms)
             .field("notifier", &self.notifier.is_some())
+            .field("dismiss_notifier", &self.dismiss_notifier.is_some())
             .finish()
     }
 }
@@ -78,15 +80,32 @@ impl Service {
             }),
             started_at_ms: unix_millis(),
             notifier: None,
+            dismiss_notifier: None,
         }
     }
 
     /// Install a callback that is invoked whenever an alert is successfully
-    /// queued.  Frontends use this to play an alert sound; tests can leave it
-    /// unset so they stay silent.
+    /// queued.  Frontends use this to start an alert ringtone; tests can leave
+    /// it unset so they stay silent.
     pub fn with_notifier(mut self, notifier: impl Fn(&Alert) + Send + Sync + 'static) -> Self {
         self.notifier = Some(Arc::new(notifier));
         self
+    }
+
+    /// Install a callback that is invoked whenever an alert is confirmed by
+    /// being dismissed, so frontends can stop its ringtone early.
+    pub fn with_dismiss_notifier(
+        mut self,
+        notifier: impl Fn(&Alert) + Send + Sync + 'static,
+    ) -> Self {
+        self.dismiss_notifier = Some(Arc::new(notifier));
+        self
+    }
+
+    fn notify_dismissed(&self, alert: &Alert) {
+        if let Some(notifier) = &self.dismiss_notifier {
+            notifier(alert);
+        }
     }
 
     pub fn default_pet() -> Self {
@@ -134,18 +153,36 @@ impl Service {
     }
 
     pub fn dismiss_alert(&self, id: &str, now_ms: u64) -> bool {
-        let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-        inner.alerts.dismiss(id, now_ms)
+        let alert = {
+            let mut inner = self.inner.lock().expect("pet state mutex poisoned");
+            inner.alerts.dismiss_one(id, now_ms)
+        };
+        if let Some(alert) = &alert {
+            self.notify_dismissed(alert);
+        }
+        alert.is_some()
     }
 
     pub fn dismiss_oldest(&self, now_ms: u64) -> Option<Alert> {
-        let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-        inner.alerts.dismiss_oldest(now_ms)
+        let alert = {
+            let mut inner = self.inner.lock().expect("pet state mutex poisoned");
+            inner.alerts.dismiss_oldest(now_ms)
+        };
+        if let Some(alert) = &alert {
+            self.notify_dismissed(alert);
+        }
+        alert
     }
 
     pub fn clear_alerts(&self, now_ms: u64) -> usize {
-        let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-        inner.alerts.clear(now_ms)
+        let alerts = {
+            let mut inner = self.inner.lock().expect("pet state mutex poisoned");
+            inner.alerts.take_all(now_ms)
+        };
+        for alert in &alerts {
+            self.notify_dismissed(alert);
+        }
+        alerts.len()
     }
 
     pub fn alert_history(&self, now_ms: u64) -> Vec<Alert> {
@@ -781,6 +818,38 @@ mod tests {
             .push_alert(AlertRequest::info("Build", "done"), unix_millis())
             .unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![alert.id]);
+    }
+
+    #[test]
+    fn dismiss_notifier_runs_for_single_and_bulk_confirmations() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let callback_seen = Arc::clone(&seen);
+        let service = Arc::new(
+            Service::new(Pet::new("Test", unix_millis())).with_dismiss_notifier(move |alert| {
+                callback_seen.lock().unwrap().push(alert.id.clone())
+            }),
+        );
+
+        let first = service
+            .push_alert(AlertRequest::info("one", "a"), unix_millis())
+            .unwrap();
+        let second = service
+            .push_alert(AlertRequest::info("two", "b"), unix_millis())
+            .unwrap();
+        assert!(service.dismiss_alert(&first.id, unix_millis()));
+        assert_eq!(service.dismiss_oldest(unix_millis()).unwrap().id, second.id);
+
+        let third = service
+            .push_alert(AlertRequest::info("three", "c"), unix_millis())
+            .unwrap();
+        let fourth = service
+            .push_alert(AlertRequest::info("four", "d"), unix_millis())
+            .unwrap();
+        assert_eq!(service.clear_alerts(unix_millis()), 2);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![first.id, second.id, third.id, fourth.id]
+        );
     }
 
     #[test]

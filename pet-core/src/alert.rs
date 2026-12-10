@@ -221,13 +221,18 @@ impl AlertCenter {
     }
 
     pub fn dismiss(&mut self, id: &str, now_ms: u64) -> bool {
+        self.dismiss_one(id, now_ms).is_some()
+    }
+
+    /// Dismiss one alert and return it, so callers can stop its ringtone.
+    pub fn dismiss_one(&mut self, id: &str, now_ms: u64) -> Option<Alert> {
         if let Some(index) = self.queued.iter().position(|alert| alert.id == id) {
             let mut alert = self.queued.remove(index);
             alert.dismissed_at_ms = Some(now_ms);
-            self.remember(alert);
-            true
+            self.remember(alert.clone());
+            Some(alert)
         } else {
-            false
+            None
         }
     }
 
@@ -242,13 +247,20 @@ impl AlertCenter {
     }
 
     pub fn clear(&mut self, now_ms: u64) -> usize {
-        let count = self.queued.len();
+        self.take_all(now_ms).len()
+    }
+
+    /// Dismiss every queued alert and return them, so callers can stop their
+    /// ringtones.
+    pub fn take_all(&mut self, now_ms: u64) -> Vec<Alert> {
         let drained = std::mem::take(&mut self.queued);
+        let mut dismissed = Vec::with_capacity(drained.len());
         for mut alert in drained {
             alert.dismissed_at_ms = Some(now_ms);
-            self.remember(alert);
+            self.remember(alert.clone());
+            dismissed.push(alert);
         }
-        count
+        dismissed
     }
 
     pub fn history(&self) -> &[Alert] {
