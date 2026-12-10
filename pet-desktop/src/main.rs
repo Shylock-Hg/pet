@@ -156,7 +156,7 @@ fn setup_layer_shell(window: &gtk::ApplicationWindow, enabled: bool) -> bool {
         window.set_margin(Edge::Bottom, 24);
         window.set_margin(Edge::Right, 24);
         window.set_exclusive_zone(0);
-        window.set_keyboard_mode(KeyboardMode::OnDemand);
+        window.set_keyboard_mode(KeyboardMode::None);
     }
     supported
 }
@@ -204,6 +204,9 @@ fn build_window(
         .title("Pet")
         .decorated(false)
         .resizable(false)
+        // The pet is a passive overlay: it must never take keyboard focus or
+        // swallow keystrokes meant for the application underneath it.
+        .focusable(false)
         .default_width(width)
         .default_height(height)
         .build();
@@ -301,19 +304,6 @@ fn build_window(
         popover_for_right.popup();
     });
     area.add_controller(right_click);
-
-    // Escape closes the pet when the layer surface has keyboard focus.
-    let key = gtk::EventControllerKey::new();
-    let window_for_key = window.clone();
-    key.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            window_for_key.close();
-            gtk::glib::Propagation::Stop
-        } else {
-            gtk::glib::Propagation::Proceed
-        }
-    });
-    window.add_controller(key);
 
     window.present();
     window
@@ -481,6 +471,7 @@ fn print_help() {
            -h, --help            show this help\n\
          \n\
          Click the pet to cuddle, double-click to feed, click a bubble to dismiss\n\
-         it, and right-click for the full action menu. Escape quits.\n"
+         it, and right-click for the full action menu. The pet never captures\n\
+         keyboard input; use the 'Quit pet' menu entry to close it.\n"
     );
 }

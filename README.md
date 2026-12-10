@@ -66,8 +66,8 @@ cargo run -p petctl -- interact cuddle
 ```
 
 Click the pet to cuddle, double-click to feed, click a bubble to dismiss it,
-and right-click for the action menu. `Esc` quits when the layer surface has
-keyboard focus.
+and right-click for the action menu. The pet is a passive overlay and never
+captures keyboard input; use the *Quit pet* entry in its menu to close it.
 
 ### No desktop session?
 
