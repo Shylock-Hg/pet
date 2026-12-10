@@ -1,0 +1,19 @@
+[package]
+name = "pet-desktop"
+description = "Wayland-first floating desktop pet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["layer-shell"]
+layer-shell = ["dep:gtk4-layer-shell"]
+
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_6"] }
+gtk4-layer-shell = { version = "0.9", optional = true }
+pet-core.workspace = true
+pet-render.workspace = true
+pet-server.workspace = true

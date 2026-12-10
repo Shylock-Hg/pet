@@ -1,0 +1,121 @@
+# Architecture
+
+```
+                         ┌──────────────────────────────┐
+  curl / editor hook ───▶│ pet-server HTTP (loopback)   │
+                         │  alerts + pet interactions   │
+                         └──────────────┬───────────────┘
+                                        │ Arc<Service>, Mutex<State>
+                    ┌───────────────────┴───────────────────┐
+                    ▼                                       ▼
+          ┌──────────────────┐                    ┌──────────────────┐
+          │ pet-desktop      │                    │ petd             │
+          │ GTK4 + layer     │                    │ headless daemon  │
+          │ shell, Wayland   │                    │ + persistence    │
+          └────────┬─────────┘                    └──────────────────┘
+                   │ Scene { Pet, alerts, now }
+                   ▼
+          ┌──────────────────┐        ┌──────────────────┐
+          │ pet-render       │◀───────│ pet-android      │
+          │ tiny-skia + font │        │ NativeActivity   │
+          │ RGBA Frame       │        │ softbuffer       │
+          └──────────────────┘        └──────────────────┘
+                   ▲
+          ┌────────┴─────────┐
+          │ pet-core         │
+          │ model + alerts   │
+          │ persistence      │
+          └──────────────────┘
+```
+
+## Design choices
+
+### One model, several frontends
+
+`pet-core` has no platform code. It owns `Pet`, `Mood`, `Action`, `Alert`,
+`AlertCenter`, persistence, and time helpers. The desktop app, Android app, and
+daemon all drive the same model. This is what keeps the pet's behaviour
+consistent and makes the model easy to unit-test without a display server.
+
+The model is time-driven rather than frame-driven: `Pet::tick(now_ms)` applies
+elapsed-time changes and caps offline time at eight hours. Rendering only reads
+a snapshot, so animation speed does not change the simulation.
+
+### Shared software renderer
+
+`pet-render` uses tiny-skia to draw the pet, nameplate, and alert bubble into an
+RGBA8 premultiplied bitmap. It also embeds Roboto Regular/Bold and does its own
+word wrapping and glyph rasterisation, so no system font or platform text API is
+required.
+
+- GTK/Wayland converts the frame to a Cairo `ARGB32` image surface.
+- Android converts it to `0xAARRGGBB` words and alpha-composites it onto a
+  background before handing it to `softbuffer`.
+
+The renderer is deterministic for a given `(pet, alerts, now_ms, scale)`, which
+is why `cargo run -p pet-render --example snapshot` can generate the README
+image on a headless machine.
+
+### Wayland layer shell
+
+`pet-desktop` uses GTK4 for the event loop and canvas, and gtk4-layer-shell for
+the actual desktop integration. When both Wayland and the
+`zwlr_layer_shell_v1` protocol are available, it creates a transparent surface
+on the overlay layer anchored to the bottom-right with an exclusive zone of
+zero, so it floats above normal windows without reserving desktop space.
+
+If layer shell is unavailable (X11, a compositor without the protocol, or
+`--no-layer-shell`), the app falls back to a normal undecorated window and
+prints a notice. The pet remains functional but cannot be guaranteed to stay
+above other windows.
+
+The drawing area is the whole 340×360 logical canvas. The transparent region is
+still inside the layer surface, so clicks near the pet are captured by the pet
+window rather than passed through. A future improvement is to set a tighter
+input region for the pet/bubble shapes.
+
+### Alert transport
+
+The HTTP server is implemented with `std::net` rather than a web framework. It
+handles one short-lived connection per request on a helper thread, parses only
+what the API needs, and shuts down cleanly when its handle is dropped. This keeps
+the dependency graph small and makes the interface usable from shell scripts
+without installing a client library.
+
+`pet-client` is the same tiny protocol implemented as a Rust client for
+`petctl` and tests. It supports content-length and chunked responses so it can
+also talk to a small proxy if needed.
+
+### Persistence
+
+State is one JSON file. Writes go to a temporary sibling and are atomically
+renamed, so a crash cannot leave a half-written pet. `petd` saves every five
+seconds and on Ctrl-C; the desktop app saves every 30 seconds and on GTK
+shutdown. Android uses its internal data directory and saves on lifecycle
+events. A missing state file starts a fresh pet; a corrupt one is reported and
+replaced with a fresh pet rather than preventing startup.
+
+### Android
+
+The Android frontend is a `cdylib` with the `android-activity` crate and the
+`native-activity` feature. Android loads it via the manifest's
+`android.app.lib_name` metadata. There is no Java/Kotlin source in the project.
+`softbuffer` writes directly to the NDK native window; the shared renderer is
+centred over a software gradient background.
+
+The current Android activity is full-screen. A real system overlay requires a
+foreground service and `TYPE_APPLICATION_OVERLAY` window managed through JNI;
+the manifest already declares `SYSTEM_ALERT_WINDOW` and the shared HTTP/render
+layers are ready for that next step.
+
+## Testing strategy
+
+- `pet-core`: time simulation, clamping, moods, levels, action aliases, alert
+  validation/expiry/queue bounds, persistence round-trips.
+- `pet-render`: dimensions, scale validation, transparency, deterministic
+  frames, alert changes, long-text wrapping, every species/severity.
+- `pet-server`: real loopback HTTP requests for health, create/list/dismiss,
+  plain text, bare JSON, interactions, auth, and error paths.
+- `pet-client`: end-to-end client against an ephemeral server.
+- Manual/smoke: desktop app under Xvfb, Android `cargo check` for the target,
+  and `petd` + `petctl` end-to-end including persistence on Ctrl-C.

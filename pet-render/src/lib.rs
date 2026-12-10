@@ -1,0 +1,1268 @@
+#![allow(clippy::chunks_exact_to_as_chunks, clippy::too_many_arguments)]
+
+//! Cross-platform software renderer.
+//!
+//! A frame is an RGBA8, premultiplied-alpha bitmap.  The GTK/Wayland frontend
+//! copies it into a Cairo surface, while the Android frontend copies it into a
+//! `softbuffer` surface.  Keeping rendering here means the pet looks identical
+//! on every platform and can be snapshot-tested without a display server.
+
+use fontdue::{Font, FontSettings};
+use pet_core::{Alert, Mood, Pet, Severity, Species};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+};
+
+const REGULAR_FONT: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
+const BOLD_FONT: &[u8] = include_bytes!("../assets/Roboto-Bold.ttf");
+
+pub const LOGICAL_WIDTH: f32 = 340.0;
+pub const LOGICAL_HEIGHT: f32 = 360.0;
+const BUBBLE_X: f32 = 18.0;
+const BUBBLE_W: f32 = LOGICAL_WIDTH - 2.0 * BUBBLE_X;
+const BUBBLE_Y: f32 = 12.0;
+const BUBBLE_PAD: f32 = 13.0;
+const PET_CX: f32 = LOGICAL_WIDTH / 2.0;
+const PET_CY: f32 = 268.0;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RenderError {
+    #[error("scale must be finite and between 0.5 and 4.0")]
+    InvalidScale,
+    #[error("could not load the bundled font")]
+    Font,
+    #[error("could not allocate a {width}x{height} pixmap")]
+    Allocation { width: u32, height: u32 },
+    #[error("could not encode PNG: {0}")]
+    Png(String),
+}
+
+/// A rendered frame.  Pixels are RGBA, premultiplied alpha, row-major.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl Frame {
+    pub fn rgba(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Convert to `0xAARRGGBB` words for `softbuffer` / Android.
+    pub fn argb_words(&self) -> Vec<u32> {
+        self.pixels
+            .chunks_exact(4)
+            .map(|p| {
+                u32::from(p[3]) << 24
+                    | u32::from(p[0]) << 16
+                    | u32::from(p[1]) << 8
+                    | u32::from(p[2])
+            })
+            .collect()
+    }
+
+    /// Convert to native-endian `ARGB32` bytes for Cairo on little-endian
+    /// machines (BGRA byte order with premultiplied channels).
+    pub fn bgra_bytes(&self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(self.pixels.len());
+        for rgba in self.pixels.chunks_exact(4) {
+            output.extend_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+        }
+        output
+    }
+
+    pub fn save_png(&self, path: impl AsRef<std::path::Path>) -> Result<(), RenderError> {
+        let size = tiny_skia::IntSize::from_wh(self.width, self.height)
+            .ok_or(RenderError::InvalidScale)?;
+        let pixmap =
+            Pixmap::from_vec(self.pixels.clone(), size).ok_or(RenderError::Allocation {
+                width: self.width,
+                height: self.height,
+            })?;
+        pixmap
+            .save_png(path)
+            .map_err(|error| RenderError::Png(error.to_string()))
+    }
+}
+
+/// Everything needed for one frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Scene<'a> {
+    pub pet: &'a Pet,
+    pub alerts: &'a [Alert],
+    pub now_ms: u64,
+}
+
+/// Renderer owns the parsed fonts so the desktop and Android loops can render
+/// 12-30 frames per second without re-parsing a font.
+pub struct Renderer {
+    scale: f32,
+    regular: Font,
+    bold: Font,
+}
+
+impl Renderer {
+    pub fn new(scale: f32) -> Result<Self, RenderError> {
+        if !scale.is_finite() || !(0.5..=4.0).contains(&scale) {
+            return Err(RenderError::InvalidScale);
+        }
+        let regular = Font::from_bytes(REGULAR_FONT, FontSettings::default())
+            .map_err(|_| RenderError::Font)?;
+        let bold =
+            Font::from_bytes(BOLD_FONT, FontSettings::default()).map_err(|_| RenderError::Font)?;
+        Ok(Self {
+            scale,
+            regular,
+            bold,
+        })
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn width(&self) -> u32 {
+        (LOGICAL_WIDTH * self.scale).round().max(1.0) as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        (LOGICAL_HEIGHT * self.scale).round().max(1.0) as u32
+    }
+
+    pub fn render(&self, scene: &Scene<'_>) -> Frame {
+        let width = self.width();
+        let height = self.height();
+        let mut pixmap = Pixmap::new(width, height).unwrap_or_else(|| {
+            // A 1x1 fallback is preferable to panicking inside a UI draw call.
+            Pixmap::new(1, 1).expect("1x1 pixmap")
+        });
+        let transform = Transform::from_scale(self.scale, self.scale);
+
+        self.draw_pet(&mut pixmap, scene, transform);
+        if let Some(alert) = scene.alerts.first() {
+            self.draw_alert(
+                &mut pixmap,
+                scene,
+                alert,
+                scene.alerts.len().saturating_sub(1),
+                transform,
+            );
+        }
+
+        Frame {
+            width: pixmap.width(),
+            height: pixmap.height(),
+            pixels: pixmap.data().to_vec(),
+        }
+    }
+
+    fn draw_alert(
+        &self,
+        pixmap: &mut Pixmap,
+        scene: &Scene<'_>,
+        alert: &Alert,
+        waiting: usize,
+        transform: Transform,
+    ) {
+        let age = alert.age_ms(scene.now_ms);
+        let enter = (age as f32 / 180.0).clamp(0.0, 1.0);
+        let remaining = alert.remaining_fraction(scene.now_ms);
+        let exit = (remaining / 0.12).clamp(0.0, 1.0);
+        let alpha = enter.min(exit);
+        if alpha <= 0.001 {
+            return;
+        }
+        let slide = (1.0 - enter) * (1.0 - enter) * -14.0;
+
+        let title_size = 17.0;
+        let body_size = 13.5;
+        let meta_size = 9.5;
+        let max_text_width = BUBBLE_W - BUBBLE_PAD * 2.0 - 18.0;
+        let title_lines = wrap_text(
+            &self.bold,
+            &alert.title,
+            title_size,
+            self.scale,
+            max_text_width,
+            2,
+        );
+        let body_lines = wrap_text(
+            &self.regular,
+            &alert.body,
+            body_size,
+            self.scale,
+            BUBBLE_W - BUBBLE_PAD * 2.0,
+            5,
+        );
+        let title_height = title_lines.len() as f32 * 20.0;
+        let body_height = body_lines.len() as f32 * 16.5;
+        let meta_height = 13.0;
+        let bubble_h =
+            (BUBBLE_PAD * 2.0 + title_height + 3.0 + body_height + meta_height).max(62.0);
+        let bubble_y = BUBBLE_Y + slide;
+        let bubble_bottom = bubble_y + bubble_h;
+
+        // Soft drop shadow.
+        let shadow = rounded_rect(BUBBLE_X + 2.0, bubble_y + 4.0, BUBBLE_W, bubble_h, 15.0);
+        fill_path(pixmap, &shadow, color(35, 29, 50, 0.13 * alpha), transform);
+
+        // Bubble body.
+        let bubble = rounded_rect(BUBBLE_X, bubble_y, BUBBLE_W, bubble_h, 15.0);
+        fill_path(
+            pixmap,
+            &bubble,
+            color(255, 251, 246, 0.97 * alpha),
+            transform,
+        );
+        let border = severity_color(alert.severity);
+        stroke_path(
+            pixmap,
+            &bubble,
+            color(border[0], border[1], border[2], 0.32 * alpha),
+            1.0,
+            transform,
+        );
+
+        // Tail pointing down at the pet.
+        if let Some(tail) = bubble_tail(PET_CX, bubble_bottom) {
+            fill_path(pixmap, &tail, color(255, 251, 246, 0.97 * alpha), transform);
+        }
+
+        // Severity badge.
+        let badge_cx = BUBBLE_X + 20.0;
+        let badge_cy = bubble_y + 20.0;
+        if let Some(circle) = circle_path(badge_cx, badge_cy, 7.2) {
+            fill_path(
+                pixmap,
+                &circle,
+                color(border[0], border[1], border[2], alpha),
+                transform,
+            );
+        }
+        draw_severity_icon(pixmap, alert.severity, badge_cx, badge_cy, alpha, transform);
+
+        let icon_gap = 20.0;
+        let text_x = BUBBLE_X + BUBBLE_PAD + icon_gap;
+        let mut title_y = bubble_y + BUBBLE_PAD - 1.0;
+        for line in &title_lines {
+            draw_text(
+                pixmap,
+                &self.bold,
+                line,
+                text_x,
+                title_y,
+                title_size,
+                self.scale,
+                [43, 37, 51],
+                1.0 * alpha,
+            );
+            title_y += 20.0;
+        }
+
+        let body_x = BUBBLE_X + BUBBLE_PAD;
+        let mut body_y = bubble_y + BUBBLE_PAD + title_height + 3.0;
+        for line in &body_lines {
+            draw_text(
+                pixmap,
+                &self.regular,
+                line,
+                body_x,
+                body_y,
+                body_size,
+                self.scale,
+                [72, 65, 82],
+                0.94 * alpha,
+            );
+            body_y += 16.5;
+        }
+
+        // Source and age metadata.
+        let meta = format!(
+            "{}  ·  {}",
+            alert.source,
+            pet_core::format_age(alert.age_ms(scene.now_ms))
+        );
+        let meta_width = text_width(&self.regular, &meta, meta_size, self.scale);
+        draw_text(
+            pixmap,
+            &self.regular,
+            &meta,
+            BUBBLE_X + BUBBLE_W - BUBBLE_PAD - meta_width,
+            bubble_bottom - 15.0,
+            meta_size,
+            self.scale,
+            [145, 136, 151],
+            0.9 * alpha,
+        );
+
+        if waiting > 0 {
+            let badge = circle_path(BUBBLE_X + BUBBLE_W - 17.0, bubble_y + 17.0, 9.0);
+            if let Some(badge) = badge {
+                fill_path(pixmap, &badge, color(58, 48, 68, 0.9 * alpha), transform);
+            }
+            let count = format!("+{waiting}");
+            let count_width = text_width(&self.bold, &count, 8.5, self.scale);
+            draw_text(
+                pixmap,
+                &self.bold,
+                &count,
+                BUBBLE_X + BUBBLE_W - 17.0 - count_width / 2.0,
+                bubble_y + 12.0,
+                8.5,
+                self.scale,
+                [255, 255, 255],
+                alpha,
+            );
+        }
+    }
+
+    fn draw_pet(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, transform: Transform) {
+        let pet = scene.pet;
+        let mood = pet.mood();
+        let alert_present = !scene.alerts.is_empty();
+        let time = scene.now_ms as f32 / 1_000.0;
+        let asleep = pet.asleep;
+        let wobble = if asleep {
+            (time * 1.1).sin() * 1.2
+        } else if alert_present {
+            (time * 7.0).sin() * 3.4
+        } else {
+            (time * 2.2).sin() * 3.0
+        };
+        let bob = wobble;
+        let palette = Palette::for_pet(pet);
+        let body_cy = PET_CY + bob;
+        let head_y = body_cy - 20.0;
+        let breath = if asleep {
+            (time * 1.7).sin() * 0.025
+        } else {
+            (time * 2.2).sin() * 0.012
+        };
+
+        // Ground shadow.
+        if let Some(shadow) = ellipse_path(PET_CX, 330.0, 73.0, 10.0) {
+            fill_path(pixmap, &shadow, color(38, 30, 48, 0.16), transform);
+        }
+
+        // Tail behind the body.
+        let wag = (time * 3.0).sin() * 10.0;
+        if let Some(tail) = tails(&palette, pet.species, body_cy, wag) {
+            stroke_path(
+                pixmap,
+                &tail,
+                Color::from_rgba8(palette.dark[0], palette.dark[1], palette.dark[2], 255),
+                17.0,
+                transform,
+            );
+            if let Some(tip) = tail_tip(pet.species, body_cy, wag, &palette) {
+                stroke_path(
+                    pixmap,
+                    &tip,
+                    Color::from_rgba8(255, 244, 232, 255),
+                    9.0,
+                    transform,
+                );
+            }
+        }
+
+        // Feet.
+        for fx in [PET_CX - 42.0, PET_CX + 42.0] {
+            if let Some(foot) = ellipse_path(fx + wobble * 0.15, 316.0, 29.0, 16.0) {
+                fill_path(
+                    pixmap,
+                    &foot,
+                    Color::from_rgba8(palette.dark[0], palette.dark[1], palette.dark[2], 255),
+                    transform,
+                );
+            }
+        }
+
+        // Ears (drawn before the body so their bases tuck underneath).
+        match pet.species {
+            Species::Cat => {
+                for (ex, direction) in [(PET_CX - 48.0, -1.0), (PET_CX + 48.0, 1.0)] {
+                    let ear = triangle(
+                        ex,
+                        head_y - 51.0,
+                        ex + direction * 33.0,
+                        head_y - 57.0,
+                        ex + direction * 12.0,
+                        head_y - 12.0,
+                    );
+                    if let Some(ear) = ear {
+                        fill_path(
+                            pixmap,
+                            &ear,
+                            Color::from_rgba8(
+                                palette.body[0],
+                                palette.body[1],
+                                palette.body[2],
+                                255,
+                            ),
+                            transform,
+                        );
+                    }
+                    let inner = triangle(
+                        ex + direction * 4.0,
+                        head_y - 48.0,
+                        ex + direction * 24.0,
+                        head_y - 52.0,
+                        ex + direction * 11.0,
+                        head_y - 22.0,
+                    );
+                    if let Some(inner) = inner {
+                        fill_path(pixmap, &inner, color(244, 157, 171, 0.9), transform);
+                    }
+                }
+            }
+            Species::Fox => {
+                for (ex, direction) in [(PET_CX - 51.0, -1.0), (PET_CX + 51.0, 1.0)] {
+                    let ear = triangle(
+                        ex,
+                        head_y - 55.0,
+                        ex + direction * 37.0,
+                        head_y - 62.0,
+                        ex + direction * 16.0,
+                        head_y - 10.0,
+                    );
+                    if let Some(ear) = ear {
+                        fill_path(
+                            pixmap,
+                            &ear,
+                            Color::from_rgba8(
+                                palette.body[0],
+                                palette.body[1],
+                                palette.body[2],
+                                255,
+                            ),
+                            transform,
+                        );
+                    }
+                    let inner = triangle(
+                        ex + direction * 5.0,
+                        head_y - 50.0,
+                        ex + direction * 27.0,
+                        head_y - 55.0,
+                        ex + direction * 13.0,
+                        head_y - 22.0,
+                    );
+                    if let Some(inner) = inner {
+                        fill_path(pixmap, &inner, color(92, 54, 54, 0.82), transform);
+                    }
+                }
+            }
+            Species::Slime => {
+                // A little antenna and sparkle instead of ears.
+                if let Some(stem) =
+                    line_path(PET_CX + 20.0, head_y - 52.0, PET_CX + 27.0, head_y - 67.0)
+                {
+                    stroke_path(
+                        pixmap,
+                        &stem,
+                        color(palette.dark[0], palette.dark[1], palette.dark[2], 1.0),
+                        4.0,
+                        transform,
+                    );
+                }
+                if let Some(spark) = circle_path(PET_CX + 28.0, head_y - 69.0, 5.0) {
+                    fill_path(pixmap, &spark, color(255, 224, 120, 0.95), transform);
+                }
+            }
+        }
+
+        // Body.
+        if let Some(body) = ellipse_path(
+            PET_CX,
+            body_cy,
+            74.0 * (1.0 + breath),
+            67.0 * (1.0 + breath),
+        ) {
+            fill_path(
+                pixmap,
+                &body,
+                Color::from_rgba8(palette.body[0], palette.body[1], palette.body[2], 255),
+                transform,
+            );
+        }
+        // Highlight on the upper-left of the body.
+        if let Some(highlight) = ellipse_path(PET_CX - 27.0, body_cy - 30.0, 25.0, 20.0) {
+            fill_path(pixmap, &highlight, color(255, 255, 255, 0.13), transform);
+        }
+        // Belly.
+        if let Some(belly) = ellipse_path(PET_CX, body_cy + 24.0, 41.0, 34.0) {
+            fill_path(
+                pixmap,
+                &belly,
+                Color::from_rgba8(palette.belly[0], palette.belly[1], palette.belly[2], 235),
+                transform,
+            );
+        }
+
+        // Arms.
+        for (ax, dir) in [(PET_CX - 68.0, -1.0), (PET_CX + 68.0, 1.0)] {
+            if let Some(arm) =
+                ellipse_path(ax - dir * 4.0, body_cy + 13.0 - wobble * 0.25, 18.0, 27.0)
+            {
+                fill_path(
+                    pixmap,
+                    &arm,
+                    Color::from_rgba8(palette.body[0], palette.body[1], palette.body[2], 255),
+                    transform,
+                );
+            }
+        }
+
+        // Face.
+        let eye_y = body_cy - 12.0;
+        let blink_cycle = scene.now_ms % 4_600;
+        let blinking = !asleep && (blink_cycle > 4_260 && blink_cycle < 4_390);
+        let eyes_closed = asleep || blinking;
+        for ex in [PET_CX - 25.0, PET_CX + 25.0] {
+            if eyes_closed {
+                if let Some(eye) = arc_path(
+                    ex - 9.0,
+                    eye_y,
+                    18.0,
+                    12.0,
+                    0.15,
+                    std::f32::consts::PI - 0.15,
+                ) {
+                    stroke_path(
+                        pixmap,
+                        &eye,
+                        Color::from_rgba8(55, 42, 55, 255),
+                        3.0,
+                        transform,
+                    );
+                }
+            } else {
+                let eye_r = if alert_present { 9.5 } else { 8.5 };
+                if let Some(eye) = circle_path(ex, eye_y, eye_r) {
+                    fill_path(pixmap, &eye, Color::from_rgba8(52, 40, 54, 255), transform);
+                }
+                if let Some(glint) =
+                    circle_path(ex - eye_r * 0.3, eye_y - eye_r * 0.35, eye_r * 0.32)
+                {
+                    fill_path(pixmap, &glint, color(255, 255, 255, 0.95), transform);
+                }
+                if alert_present {
+                    if let Some(glint2) = circle_path(ex + eye_r * 0.35, eye_y + eye_r * 0.28, 1.6)
+                    {
+                        fill_path(pixmap, &glint2, color(255, 255, 255, 0.75), transform);
+                    }
+                }
+            }
+        }
+
+        // Cheeks.
+        for cx in [PET_CX - 46.0, PET_CX + 46.0] {
+            if let Some(cheek) = ellipse_path(cx, body_cy + 15.0, 11.0, 6.0) {
+                fill_path(pixmap, &cheek, color(244, 140, 153, 0.35), transform);
+            }
+        }
+
+        // Nose.
+        if let Some(nose) = triangle(
+            PET_CX,
+            body_cy + 3.0,
+            PET_CX - 5.0,
+            body_cy + 10.0,
+            PET_CX + 5.0,
+            body_cy + 10.0,
+        ) {
+            fill_path(
+                pixmap,
+                &nose,
+                Color::from_rgba8(palette.nose[0], palette.nose[1], palette.nose[2], 255),
+                transform,
+            );
+        }
+
+        // Mouth.
+        match mood {
+            Mood::Sleeping => {
+                if let Some(mouth) = ellipse_path(PET_CX, body_cy + 20.0, 3.0, 4.0) {
+                    fill_path(pixmap, &mouth, color(100, 66, 74, 0.8), transform);
+                }
+            }
+            Mood::Hungry | Mood::Excited => {
+                if let Some(mouth) = ellipse_path(PET_CX, body_cy + 19.0, 7.5, 6.0) {
+                    fill_path(pixmap, &mouth, color(111, 67, 75, 0.9), transform);
+                }
+                if let Some(tongue) = ellipse_path(PET_CX, body_cy + 23.0, 4.0, 2.7) {
+                    fill_path(pixmap, &tongue, color(239, 137, 150, 0.85), transform);
+                }
+            }
+            Mood::Grumpy => {
+                if let Some(mouth) = arc_path(
+                    PET_CX - 8.0,
+                    body_cy + 23.0,
+                    16.0,
+                    12.0,
+                    1.1,
+                    std::f32::consts::PI - 1.1,
+                ) {
+                    stroke_path(pixmap, &mouth, color(104, 68, 77, 0.9), 2.4, transform);
+                }
+                // Eyebrows.
+                for (sx, dir) in [(PET_CX - 35.0, 1.0), (PET_CX + 35.0, -1.0)] {
+                    if let Some(brow) =
+                        line_path(sx, body_cy - 28.0, sx + dir * 18.0, body_cy - 32.0)
+                    {
+                        stroke_path(pixmap, &brow, color(54, 41, 55, 0.85), 2.6, transform);
+                    }
+                }
+            }
+            _ => {
+                if let Some(mouth) = arc_path(
+                    PET_CX - 9.0,
+                    body_cy + 13.0,
+                    18.0,
+                    11.0,
+                    0.22,
+                    std::f32::consts::PI - 0.22,
+                ) {
+                    stroke_path(pixmap, &mouth, color(104, 68, 77, 0.9), 2.4, transform);
+                }
+            }
+        }
+
+        // Whiskers for cats and foxes.
+        if matches!(pet.species, Species::Cat | Species::Fox) {
+            for (x0, x1, y0, y1) in [
+                (PET_CX - 12.0, PET_CX - 43.0, body_cy + 9.0, body_cy + 5.0),
+                (PET_CX - 12.0, PET_CX - 44.0, body_cy + 14.0, body_cy + 15.0),
+                (PET_CX + 12.0, PET_CX + 43.0, body_cy + 9.0, body_cy + 5.0),
+                (PET_CX + 12.0, PET_CX + 44.0, body_cy + 14.0, body_cy + 15.0),
+            ] {
+                if let Some(whisker) = line_path(x0, y0, x1, y1) {
+                    stroke_path(pixmap, &whisker, color(116, 83, 77, 0.46), 1.2, transform);
+                }
+            }
+        }
+
+        // Dirt spots when the pet needs a bath.
+        if mood == Mood::Dirty || pet.cleanliness <= 35.0 {
+            for (dx, dy, r) in [
+                (PET_CX - 46.0, body_cy + 38.0, 5.0),
+                (PET_CX + 49.0, body_cy + 25.0, 3.5),
+                (PET_CX + 28.0, body_cy + 47.0, 4.0),
+            ] {
+                if let Some(spot) = circle_path(dx, dy, r) {
+                    fill_path(pixmap, &spot, color(128, 91, 61, 0.34), transform);
+                }
+            }
+        }
+
+        // Floating Zs while asleep.
+        if asleep {
+            for (index, size) in [15.0_f32, 11.0, 8.0].iter().enumerate() {
+                let phase = (time * 0.8 + index as f32 * 0.7).fract();
+                let zx = PET_CX + 55.0 + index as f32 * 11.0;
+                let zy = body_cy - 70.0 - phase * 24.0 - index as f32 * 15.0;
+                draw_text(
+                    pixmap,
+                    &self.bold,
+                    "z",
+                    zx,
+                    zy,
+                    *size,
+                    self.scale,
+                    [90, 82, 112],
+                    (1.0 - phase) * 0.55,
+                );
+            }
+        }
+
+        // Nameplate.
+        let plate = rounded_rect(PET_CX - 99.0, 336.0, 198.0, 20.0, 10.0);
+        fill_path(pixmap, &plate, color(42, 34, 54, 0.56), transform);
+        let status_color = mood_color(mood);
+        if let Some(dot) = circle_path(PET_CX - 85.0, 346.0, 3.2) {
+            fill_path(
+                pixmap,
+                &dot,
+                color(status_color[0], status_color[1], status_color[2], 0.95),
+                transform,
+            );
+        }
+        let plate_text = format!("{}  ·  Lv {}  ·  {}", pet.name, pet.level, mood.quip());
+        let plate_width = text_width(&self.regular, &plate_text, 10.5, self.scale);
+        draw_text(
+            pixmap,
+            &self.regular,
+            &plate_text,
+            PET_CX - plate_width / 2.0 + 4.0,
+            341.0,
+            10.5,
+            self.scale,
+            [248, 243, 238],
+            0.95,
+        );
+    }
+}
+
+struct Palette {
+    body: [u8; 3],
+    dark: [u8; 3],
+    belly: [u8; 3],
+    nose: [u8; 3],
+}
+
+impl Palette {
+    fn for_pet(pet: &Pet) -> Self {
+        match pet.species {
+            Species::Cat => Self {
+                body: [247, 201, 164],
+                dark: [226, 162, 122],
+                belly: [255, 238, 221],
+                nose: [213, 126, 134],
+            },
+            Species::Fox => Self {
+                body: [244, 158, 92],
+                dark: [211, 116, 64],
+                belly: [255, 232, 207],
+                nose: [92, 62, 63],
+            },
+            Species::Slime => Self {
+                body: [152, 216, 171],
+                dark: [102, 184, 132],
+                belly: [225, 248, 231],
+                nose: [80, 143, 105],
+            },
+        }
+    }
+}
+
+fn severity_color(severity: Severity) -> [u8; 3] {
+    match severity {
+        Severity::Info => [74, 144, 226],
+        Severity::Success => [59, 178, 115],
+        Severity::Warning => [224, 161, 0],
+        Severity::Error => [224, 82, 82],
+    }
+}
+
+fn mood_color(mood: Mood) -> [u8; 3] {
+    match mood {
+        Mood::Sleeping => [143, 148, 210],
+        Mood::Hungry => [238, 155, 78],
+        Mood::Sleepy => [127, 150, 211],
+        Mood::Grumpy => [220, 104, 116],
+        Mood::Dirty => [160, 128, 93],
+        Mood::Excited => [244, 178, 58],
+        Mood::Happy => [82, 190, 132],
+        Mood::Curious => [95, 164, 219],
+    }
+}
+
+fn color(r: u8, g: u8, b: u8, alpha: f32) -> Color {
+    Color::from_rgba8(r, g, b, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+fn fill_path(pixmap: &mut Pixmap, path: &Path, fill: Color, transform: Transform) {
+    let mut paint = Paint::default();
+    paint.set_color(fill);
+    paint.anti_alias = true;
+    pixmap.fill_path(path, &paint, FillRule::Winding, transform, None);
+}
+
+fn stroke_path(pixmap: &mut Pixmap, path: &Path, fill: Color, width: f32, transform: Transform) {
+    let mut brush = Paint::default();
+    brush.set_color(fill);
+    brush.anti_alias = true;
+    let stroke = Stroke {
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(path, &brush, &stroke, transform, None);
+}
+
+fn circle_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
+    if r <= 0.0 {
+        return None;
+    }
+    PathBuilder::from_circle(cx, cy, r)
+}
+
+fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
+    if rx <= 0.0 || ry <= 0.0 {
+        return None;
+    }
+    let k = 0.552_284_8;
+    let mut builder = PathBuilder::new();
+    builder.move_to(cx, cy - ry);
+    builder.cubic_to(cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy);
+    builder.cubic_to(cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry);
+    builder.cubic_to(cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy);
+    builder.cubic_to(cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry);
+    builder.close();
+    builder.finish()
+}
+
+fn rounded_rect(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Path {
+    let r = radius.min(width / 2.0).min(height / 2.0).max(0.0);
+    let k = 0.552_284_8;
+    let mut builder = PathBuilder::new();
+    builder.move_to(x + r, y);
+    builder.line_to(x + width - r, y);
+    builder.cubic_to(
+        x + width - r + r * k,
+        y,
+        x + width,
+        y + r - r * k,
+        x + width,
+        y + r,
+    );
+    builder.line_to(x + width, y + height - r);
+    builder.cubic_to(
+        x + width,
+        y + height - r + r * k,
+        x + width - r + r * k,
+        y + height,
+        x + width - r,
+        y + height,
+    );
+    builder.line_to(x + r, y + height);
+    builder.cubic_to(
+        x + r - r * k,
+        y + height,
+        x,
+        y + height - r + r * k,
+        x,
+        y + height - r,
+    );
+    builder.line_to(x, y + r);
+    builder.cubic_to(x, y + r - r * k, x + r - r * k, y, x + r, y);
+    builder.close();
+    builder.finish().expect("rounded rectangle path")
+}
+
+fn triangle(x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) -> Option<Path> {
+    let mut builder = PathBuilder::new();
+    builder.move_to(x1, y1);
+    builder.line_to(x2, y2);
+    builder.line_to(x3, y3);
+    builder.close();
+    builder.finish()
+}
+
+fn line_path(x1: f32, y1: f32, x2: f32, y2: f32) -> Option<Path> {
+    let mut builder = PathBuilder::new();
+    builder.move_to(x1, y1);
+    builder.line_to(x2, y2);
+    builder.finish()
+}
+
+fn arc_path(cx: f32, cy: f32, rx: f32, ry: f32, start: f32, end: f32) -> Option<Path> {
+    let segments = 18;
+    let mut builder = PathBuilder::new();
+    for index in 0..=segments {
+        let t = index as f32 / segments as f32;
+        let angle = start + (end - start) * t;
+        let x = cx + rx * angle.cos();
+        let y = cy + ry * angle.sin();
+        if index == 0 {
+            builder.move_to(x, y);
+        } else {
+            builder.line_to(x, y);
+        }
+    }
+    builder.finish()
+}
+
+fn bubble_tail(cx: f32, bottom: f32) -> Option<Path> {
+    let mut builder = PathBuilder::new();
+    builder.move_to(cx - 13.0, bottom - 1.0);
+    builder.cubic_to(
+        cx - 8.0,
+        bottom + 7.0,
+        cx - 2.0,
+        bottom + 16.0,
+        cx + 5.0,
+        bottom + 17.0,
+    );
+    builder.cubic_to(
+        cx + 1.0,
+        bottom + 10.0,
+        cx + 7.0,
+        bottom + 4.0,
+        cx + 14.0,
+        bottom - 1.0,
+    );
+    builder.close();
+    builder.finish()
+}
+
+fn tails(palette: &Palette, species: Species, body_cy: f32, wag: f32) -> Option<Path> {
+    let mut builder = PathBuilder::new();
+    match species {
+        Species::Cat => {
+            builder.move_to(PET_CX + 56.0, body_cy + 33.0);
+            builder.cubic_to(
+                PET_CX + 99.0,
+                body_cy + 34.0,
+                PET_CX + 109.0 + wag,
+                body_cy - 12.0,
+                PET_CX + 93.0 + wag,
+                body_cy - 33.0,
+            );
+        }
+        Species::Fox => {
+            builder.move_to(PET_CX + 52.0, body_cy + 30.0);
+            builder.cubic_to(
+                PET_CX + 105.0,
+                body_cy + 54.0,
+                PET_CX + 127.0 + wag,
+                body_cy + 5.0,
+                PET_CX + 104.0 + wag,
+                body_cy - 41.0,
+            );
+        }
+        Species::Slime => {
+            builder.move_to(PET_CX + 51.0, body_cy + 31.0);
+            builder.cubic_to(
+                PET_CX + 83.0,
+                body_cy + 27.0,
+                PET_CX + 92.0 + wag * 0.5,
+                body_cy + 10.0,
+                PET_CX + 80.0 + wag * 0.5,
+                body_cy - 2.0,
+            );
+        }
+    }
+    let _ = palette;
+    builder.finish()
+}
+
+fn tail_tip(species: Species, body_cy: f32, wag: f32, palette: &Palette) -> Option<Path> {
+    let _ = palette;
+    let (x, y) = match species {
+        Species::Cat => (PET_CX + 92.0 + wag, body_cy - 31.0),
+        Species::Fox => (PET_CX + 104.0 + wag, body_cy - 39.0),
+        Species::Slime => (PET_CX + 80.0 + wag * 0.5, body_cy - 1.0),
+    };
+    line_path(x - 2.0, y + 2.0, x, y)
+}
+
+fn draw_severity_icon(
+    pixmap: &mut Pixmap,
+    severity: Severity,
+    cx: f32,
+    cy: f32,
+    alpha: f32,
+    transform: Transform,
+) {
+    let white = color(255, 255, 255, alpha);
+    match severity {
+        Severity::Success => {
+            let mut builder = PathBuilder::new();
+            builder.move_to(cx - 4.0, cy);
+            builder.line_to(cx - 1.0, cy + 3.0);
+            builder.line_to(cx + 4.5, cy - 3.5);
+            if let Some(path) = builder.finish() {
+                stroke_path(pixmap, &path, white, 1.7, transform);
+            }
+        }
+        Severity::Info => {
+            if let Some(path) = line_path(cx, cy - 4.0, cx, cy + 4.0) {
+                stroke_path(pixmap, &path, white, 1.7, transform);
+            }
+            if let Some(dot) = circle_path(cx, cy + 1.8, 1.0) {
+                fill_path(pixmap, &dot, white, transform);
+            }
+        }
+        Severity::Warning | Severity::Error => {
+            if let Some(path) = line_path(cx, cy - 4.5, cx, cy + 1.5) {
+                stroke_path(pixmap, &path, white, 1.8, transform);
+            }
+            if let Some(dot) = circle_path(cx, cy + 4.3, 1.1) {
+                fill_path(pixmap, &dot, white, transform);
+            }
+        }
+    }
+}
+
+fn measure_text(font: &Font, text: &str, size: f32, scale: f32) -> f32 {
+    let size_px = (size * scale).max(0.1);
+    text.chars()
+        .map(|ch| font.metrics(ch, size_px).advance_width)
+        .sum::<f32>()
+        / scale
+}
+
+fn text_width(font: &Font, text: &str, size: f32, scale: f32) -> f32 {
+    measure_text(font, text, size, scale)
+}
+
+fn wrap_text(
+    font: &Font,
+    text: &str,
+    size: f32,
+    scale: f32,
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.lines() {
+        if paragraph.trim().is_empty() {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let mut current = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{current} {word}")
+            };
+            if measure_text(font, &candidate, size, scale) <= max_width {
+                current = candidate;
+                continue;
+            }
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            // Break words that are longer than the bubble.
+            let mut rest = word.to_owned();
+            while measure_text(font, &rest, size, scale) > max_width && rest.chars().count() > 1 {
+                let mut cut = rest.chars().count();
+                while cut > 1 {
+                    let candidate: String = rest.chars().take(cut).collect();
+                    if measure_text(font, &candidate, size, scale) <= max_width {
+                        break;
+                    }
+                    cut -= 1;
+                }
+                let head: String = rest.chars().take(cut).collect();
+                let tail: String = rest.chars().skip(cut).collect();
+                lines.push(head);
+                rest = tail;
+            }
+            current = rest;
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            while !last.is_empty()
+                && measure_text(font, &format!("{last}…"), size, scale) > max_width
+            {
+                last.pop();
+            }
+            last.push('…');
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn draw_text(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    text: &str,
+    x: f32,
+    y_top: f32,
+    size: f32,
+    scale: f32,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    let size_px = (size * scale).max(0.1);
+    let metrics = font.horizontal_line_metrics(size_px);
+    let ascent = metrics.map(|m| m.ascent).unwrap_or(size_px * 0.8);
+    let baseline = y_top * scale + ascent;
+    let mut pen_x = x * scale;
+    for ch in text.chars() {
+        let (glyph, bitmap) = font.rasterize(ch, size_px);
+        if glyph.width > 0 && glyph.height > 0 {
+            let gx = pen_x + glyph.xmin as f32;
+            let gy = baseline - (glyph.ymin as f32 + glyph.height as f32);
+            for row in 0..glyph.height {
+                for col in 0..glyph.width {
+                    let coverage = bitmap[row * glyph.width + col];
+                    if coverage == 0 {
+                        continue;
+                    }
+                    blend_pixel(
+                        pixmap,
+                        (gx + col as f32).round() as i32,
+                        (gy + row as f32).round() as i32,
+                        rgb,
+                        alpha * (coverage as f32 / 255.0),
+                    );
+                }
+            }
+        }
+        pen_x += glyph.advance_width;
+    }
+}
+
+fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
+    let width = pixmap.width() as i32;
+    let height = pixmap.height() as i32;
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return;
+    }
+    let alpha = alpha.clamp(0.0, 1.0);
+    let source_alpha = (alpha * 255.0).round() as u32;
+    if source_alpha == 0 {
+        return;
+    }
+    let dest_alpha = 255 - source_alpha;
+    let index = ((y * width + x) * 4) as usize;
+    let data = pixmap.data_mut();
+    for channel in 0..3 {
+        let source = u32::from(rgb[channel]) * source_alpha / 255;
+        data[index + channel] =
+            (source + u32::from(data[index + channel]) * dest_alpha / 255).min(255) as u8;
+    }
+    data[index + 3] = (source_alpha + u32::from(data[index + 3]) * dest_alpha / 255).min(255) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pet_core::{unix_millis, AlertRequest, Pet};
+
+    fn pet() -> Pet {
+        Pet::new("Mochi", 0)
+    }
+
+    fn alert(title: &str, body: &str) -> Alert {
+        AlertRequest::info(title, body).into_alert(0).unwrap()
+    }
+
+    #[test]
+    fn frame_has_expected_dimensions_and_transparency() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let pet = pet();
+        let frame = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 1_000,
+        });
+        assert_eq!(frame.width, 340);
+        assert_eq!(frame.height, 360);
+        assert!(frame.pixels.iter().skip(3).step_by(4).any(|a| *a == 0));
+        assert!(frame.pixels.iter().skip(3).step_by(4).any(|a| *a == 255));
+        assert_eq!(frame.bgra_bytes().len(), frame.pixels.len());
+        assert_eq!(
+            frame.argb_words().len(),
+            (frame.width * frame.height) as usize
+        );
+    }
+
+    #[test]
+    fn scale_changes_dimensions() {
+        let renderer = Renderer::new(2.0).unwrap();
+        let pet = pet();
+        let frame = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 1_000,
+        });
+        assert_eq!(frame.width, 680);
+        assert_eq!(frame.height, 720);
+    }
+
+    #[test]
+    fn invalid_scales_are_rejected() {
+        assert!(matches!(Renderer::new(0.0), Err(RenderError::InvalidScale)));
+        assert!(matches!(Renderer::new(9.0), Err(RenderError::InvalidScale)));
+        assert!(matches!(
+            Renderer::new(f32::NAN),
+            Err(RenderError::InvalidScale)
+        ));
+    }
+
+    #[test]
+    fn alert_changes_the_frame() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let pet = pet();
+        let plain = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 1_000,
+        });
+        let alerts = vec![alert("Build finished", "All checks passed in 42 seconds")];
+        let with_alert = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &alerts,
+            now_ms: 1_000,
+        });
+        assert_ne!(plain.pixels, with_alert.pixels);
+    }
+
+    #[test]
+    fn render_is_deterministic_for_the_same_instant() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let pet = pet();
+        let first = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 12_345,
+        });
+        let second = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 12_345,
+        });
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn very_long_text_is_wrapped_and_does_not_grow_out_of_canvas() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let pet = pet();
+        let alerts = vec![alert(
+            "A very long alert title that should be wrapped rather than overflowing the bubble",
+            &"supercalifragilisticexpialidocious ".repeat(20),
+        )];
+        let frame = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &alerts,
+            now_ms: 1_000,
+        });
+        assert_eq!(frame.width, 340);
+        assert_eq!(frame.height, 360);
+        assert_eq!(frame.pixels.len(), 340 * 360 * 4);
+    }
+
+    #[test]
+    fn all_severities_and_species_render() {
+        let renderer = Renderer::new(1.0).unwrap();
+        for species in [Species::Cat, Species::Fox, Species::Slime] {
+            let pet = Pet::new("Mochi", 0).with_species(species);
+            for severity in [
+                Severity::Info,
+                Severity::Success,
+                Severity::Warning,
+                Severity::Error,
+            ] {
+                let alerts = vec![AlertRequest::info("Title", "Body")
+                    .with_severity(severity)
+                    .into_alert(unix_millis())
+                    .unwrap()];
+                let frame = renderer.render(&Scene {
+                    pet: &pet,
+                    alerts: &alerts,
+                    now_ms: unix_millis(),
+                });
+                assert!(frame.pixels.iter().skip(3).step_by(4).any(|a| *a > 0));
+            }
+        }
+    }
+}

@@ -1,0 +1,217 @@
+# pet
+
+A small desktop virtual pet written entirely in Rust. It lives on a Wayland
+desktop in a transparent, always-on-top `wlr-layer-shell` surface, reacts to
+clicks, and can show alerts sent by any local program over a tiny HTTP API.
+
+![The pet showing a build-finished alert](docs/screenshot.png)
+
+## What works today
+
+- **Wayland-first Linux desktop app** — transparent layer-shell overlay anchored
+  to the bottom-right corner, with a graceful undecorated-window fallback on
+  compositors without layer-shell support.
+- **A real little pet** — mood, hunger, energy, happiness, cleanliness, levels,
+  passive time-based simulation, idle bobbing, blinking, tail wagging, sleeping
+  `z`s, dirt spots, and species-specific art (cat, fox, slime).
+- **Alerts with an interface** — `POST` JSON/plain-text/form data to the local
+  API; alerts appear as a speech bubble and can be dismissed by clicking,
+  `petctl`, or `DELETE`.
+- **CLI + headless daemon** — `petctl` for scripts and terminals, and `petd` for a
+  pet without a window.
+- **Android NativeActivity frontend** — the same model and renderer packaged as
+  a pure-Rust Android app, with the same loopback alert API.
+- **Persistence** — state is stored as JSON under `$XDG_STATE_HOME/pet/` (or a
+  path of your choice) and saved on exit and periodically.
+
+The desktop uses GTK4 only as the Wayland shell/canvas integration; all pet
+state, behaviour, alert handling, and pixel rendering live in Rust crates in
+this workspace. The Android app has no Kotlin/Java code.
+
+## Quick start (Linux)
+
+Prerequisites: Rust 1.93+, a Wayland compositor that supports
+`wlr-layer-shell` (Sway, Hyprland, Wayfire, KDE Plasma, …), GTK4, and
+gtk4-layer-shell.
+
+```sh
+# Debian/Ubuntu
+sudo apt install build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev
+
+cargo build --release -p pet-desktop
+./target/release/pet-desktop
+```
+
+The default `layer-shell` feature needs the gtk4-layer-shell development
+package. To build only the fallback window on a system without it:
+
+```sh
+cargo build --release -p pet-desktop --no-default-features
+```
+
+In another terminal:
+
+```sh
+# Send an alert
+cargo run -p petctl -- alert --title "Build finished" \
+  --body "All checks passed" --severity success --ttl 30
+
+# Or use curl directly
+curl -s http://127.0.0.1:47831/v1/alerts \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Water break","message":"Stretch for a minute","severity":"info"}'
+
+# Pet the cat
+cargo run -p petctl -- interact cuddle
+```
+
+Click the pet to cuddle, double-click to feed, click a bubble to dismiss it,
+and right-click for the action menu. `Esc` quits when the layer surface has
+keyboard focus.
+
+### No desktop session?
+
+```sh
+cargo run -p petd -- --listen 127.0.0.1:47831
+curl -s http://127.0.0.1:47831/health
+```
+
+`petd` prints new alerts and persists the pet while it runs. It is useful for
+testing alert integrations on a server or CI machine.
+
+## Alert API
+
+The listener binds to `127.0.0.1:47831` by default.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | liveness/version/alert count |
+| `GET` | `/v1/state` | pet, mood, active alerts, server info |
+| `GET` | `/v1/pet` | pet + mood |
+| `GET` | `/v1/alerts` | active alerts |
+| `GET` | `/v1/alerts/history` | dismissed/expired alerts |
+| `POST` | `/v1/alerts` | create an alert |
+| `POST` | `/v1/alerts/dismiss` | dismiss the oldest alert |
+| `DELETE` | `/v1/alerts` | dismiss all alerts |
+| `DELETE` | `/v1/alerts/{id}` | dismiss one alert |
+| `POST` | `/v1/interact/{action}` | feed, play, cuddle, sleep, wake, clean, dance |
+
+Aliases exist for shorter scripts: `/alert`, `/alerts`, `/state`, `/interact`.
+`POST /v1/alerts` accepts:
+
+```json
+{
+  "title": "Build finished",
+  "body": "All 42 checks passed",
+  "severity": "success",
+  "source": "ci",
+  "ttl_seconds": 20
+}
+```
+
+- `title` and `body` are optional individually, but at least one is required.
+  `message` is accepted as an alias for `body`.
+- `severity` is `info` (default), `success`, `warning`, or `error`.
+- `ttl_seconds` is clamped to 1 second–24 hours; the default is 20 seconds.
+- Plain text bodies and `application/x-www-form-urlencoded` bodies also work.
+
+Set `PET_API_TOKEN` (or `--token`) to require
+`Authorization: Bearer <token>` on every route except `/health`. The server
+only listens on loopback by default, but CORS is enabled for convenience; use
+`--no-cors` and a token if you expose it to browser pages.
+
+See [docs/protocol.md](docs/protocol.md) for full examples and response codes.
+
+## Configuration
+
+Environment variables are shared by the desktop app and daemon:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PET_NAME` | `Mochi` | pet name |
+| `PET_SPECIES` | `cat` | `cat`, `fox`, or `slime` |
+| `PET_LISTEN` | `127.0.0.1:47831` | alert HTTP address |
+| `PET_SCALE` | `1.0` | desktop render scale (`0.5`–`4.0`) |
+| `PET_STATE_FILE` | XDG state path | persistent JSON file |
+| `PET_API_TOKEN` | unset | optional bearer token |
+| `PET_CORS` | `1` | set `0` to omit CORS headers |
+| `PET_URL` | `http://127.0.0.1:47831` | `petctl` target |
+| `PET_NO_STATE` | unset | set `1` to disable persistence in `petd` |
+
+Run `pet-desktop --help`, `petd --help`, or `petctl --help` for flags.
+
+## Android
+
+The Android frontend is a pure-Rust `NativeActivity` that uses the same
+`pet-core`, `pet-render`, and `pet-server` crates. It renders with
+`softbuffer` through the NDK native window.
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+# ANDROID_NDK_HOME must point at an installed NDK.
+./scripts/build-android.sh aarch64-linux-android
+cd android && ./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+To deliver alerts from a host machine to the app running on a device:
+
+```sh
+adb forward tcp:47831 tcp:47831
+curl -s http://127.0.0.1:47831/v1/alerts \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Hello from adb","body":"The Android pet is alive"}'
+```
+
+The current Android release is a full-screen immersive pet. A true
+`TYPE_APPLICATION_OVERLAY` system overlay needs a foreground service, the
+`SYSTEM_ALERT_WINDOW` permission, and additional JNI plumbing; the manifest
+and API are prepared for that follow-up, but it is not claimed as complete yet.
+The Wayland desktop app is the fully floating target today.
+
+## Workspace
+
+| Crate | Responsibility |
+| --- | --- |
+| `pet-core` | pet model, moods, actions, alert queue, persistence |
+| `pet-render` | deterministic tiny-skia sprite/alert renderer |
+| `pet-server` | shared service + dependency-free HTTP API |
+| `pet-client` | small HTTP client used by `petctl` |
+| `pet-desktop` | Wayland GTK4 layer-shell frontend |
+| `petd` | headless alert daemon |
+| `petctl` | command-line control |
+| `pet-android` | pure-Rust Android NativeActivity frontend |
+
+More detail: [docs/architecture.md](docs/architecture.md).
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+cargo run -p pet-render --example snapshot -- docs/screenshot.png
+```
+
+The repository CI check validates the layout and whitespace only; the
+self-hosted runner cannot currently provision a Rust toolchain or GTK packages.
+Run the commands below locally (or in CI with those dependencies) for the full
+suite. The GTK desktop frontend needs GTK4/gtk4-layer-shell development
+packages and is smoke-tested on a Wayland machine. To check both desktop paths:
+
+```sh
+cargo check -p pet-desktop
+cargo check -p pet-desktop --no-default-features
+```
+
+For the Android target:
+
+```sh
+cargo check -p pet-android --target aarch64-linux-android
+```
+
+## License
+
+MIT. The bundled Roboto font is licensed under Apache-2.0; see
+`pet-render/assets/Roboto-LICENSE.txt`.

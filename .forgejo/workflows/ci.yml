@@ -1,0 +1,23 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  repository-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify repository layout
+        run: |
+          set -eu
+          test -f Cargo.toml
+          test -f Cargo.lock
+          test -f README.md
+          test -f LICENSE
+          test -f docs/protocol.md
+          test -f docs/architecture.md
+          test -f docs/screenshot.png
+          grep -q '^\[workspace\]' Cargo.toml
+          test ! -d target
+          echo "Repository layout is valid."

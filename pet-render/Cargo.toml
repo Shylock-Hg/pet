@@ -1,0 +1,17 @@
+[package]
+name = "pet-render"
+description = "Portable software renderer for the pet and its alert bubble"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fontdue.workspace = true
+pet-core.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,398 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+pub const MAX_ALERT_TITLE: usize = 80;
+pub const MAX_ALERT_BODY: usize = 1_000;
+pub const DEFAULT_ALERT_TTL_MS: u64 = 20_000;
+const MAX_ALERT_TTL_SECONDS: u64 = 24 * 3_600;
+const MAX_QUEUED_ALERTS: usize = 32;
+const MAX_HISTORY: usize = 64;
+
+/// Visual urgency of an alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    #[default]
+    Info,
+    #[serde(alias = "notice", alias = "ok")]
+    Success,
+    #[serde(alias = "warn", alias = "warning")]
+    Warning,
+    #[serde(alias = "err", alias = "critical")]
+    Error,
+}
+
+impl Severity {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "info" | "information" => Some(Self::Info),
+            "success" | "ok" | "notice" => Some(Self::Success),
+            "warning" | "warn" => Some(Self::Warning),
+            "error" | "err" | "critical" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Info => "Note",
+            Self::Success => "Done",
+            Self::Warning => "Heads up",
+            Self::Error => "Problem",
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Incoming alert, before validation and id assignment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AlertRequest {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "message")]
+    pub body: String,
+    #[serde(default)]
+    pub severity: Severity,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// How long the alert should stay on screen.  Omitted uses the 20 second
+    /// default; values are clamped to 1 second .. 24 hours.
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+}
+
+impl AlertRequest {
+    pub fn info(title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_severity(mut self, severity: Severity) -> Self {
+        self.severity = severity;
+        self
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    /// Validate and create the immutable alert.
+    pub fn into_alert(self, now_ms: u64) -> Result<Alert, AlertError> {
+        let raw_title = self.title.trim();
+        let raw_body = self.body.trim();
+        if raw_title.is_empty() && raw_body.is_empty() {
+            return Err(AlertError::Empty);
+        }
+
+        let title = if raw_title.is_empty() {
+            first_line(raw_body)
+        } else {
+            raw_title.to_owned()
+        };
+        let body = if raw_body.is_empty() {
+            title.clone()
+        } else {
+            raw_body.to_owned()
+        };
+        let title = truncate_chars(&sanitize(&title), MAX_ALERT_TITLE);
+        let body = truncate_chars(&sanitize(&body), MAX_ALERT_BODY);
+        let source = truncate_chars(&sanitize(self.source.as_deref().unwrap_or("api")), 40);
+        let ttl_ms = self
+            .ttl_seconds
+            .map(|seconds| seconds.clamp(1, MAX_ALERT_TTL_SECONDS) * 1_000)
+            .unwrap_or(DEFAULT_ALERT_TTL_MS);
+        let created_at_ms = now_ms;
+
+        Ok(Alert {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            body,
+            severity: self.severity,
+            source,
+            created_at_ms,
+            expires_at_ms: created_at_ms.saturating_add(ttl_ms),
+            dismissed_at_ms: None,
+        })
+    }
+}
+
+/// A validated alert delivered to the frontend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Alert {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub severity: Severity,
+    pub source: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub dismissed_at_ms: Option<u64>,
+}
+
+impl Alert {
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.dismissed_at_ms.is_none() && now_ms < self.expires_at_ms
+    }
+
+    /// Remaining fraction of the alert's lifetime, 0.0..=1.0.
+    pub fn remaining_fraction(&self, now_ms: u64) -> f32 {
+        let lifetime = self.expires_at_ms.saturating_sub(self.created_at_ms);
+        if lifetime == 0 {
+            return 0.0;
+        }
+        let remaining = self.expires_at_ms.saturating_sub(now_ms);
+        (remaining as f32 / lifetime as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn age_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.created_at_ms)
+    }
+}
+
+/// Alert queue with expiry and a small dismissed history.
+#[derive(Debug, Clone, Default)]
+pub struct AlertCenter {
+    queued: Vec<Alert>,
+    history: Vec<Alert>,
+}
+
+impl AlertCenter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, request: AlertRequest, now_ms: u64) -> Result<Alert, AlertError> {
+        let alert = request.into_alert(now_ms)?;
+        if self.queued.len() >= MAX_QUEUED_ALERTS {
+            if let Some(oldest) = self.queued.first().cloned() {
+                self.queued.remove(0);
+                self.remember(oldest);
+            }
+        }
+        self.queued.push(alert.clone());
+        Ok(alert)
+    }
+
+    /// Return every non-expired, non-dismissed alert, oldest first.  Expired
+    /// alerts are moved into history as a side effect.
+    pub fn active(&mut self, now_ms: u64) -> Vec<Alert> {
+        let mut expired = Vec::new();
+        let mut active = Vec::with_capacity(self.queued.len());
+        for alert in self.queued.drain(..) {
+            if alert.is_active(now_ms) {
+                active.push(alert);
+            } else {
+                expired.push(alert);
+            }
+        }
+        self.queued = active.clone();
+        for alert in expired {
+            self.remember(alert);
+        }
+        active
+    }
+
+    pub fn dismiss(&mut self, id: &str, now_ms: u64) -> bool {
+        if let Some(index) = self.queued.iter().position(|alert| alert.id == id) {
+            let mut alert = self.queued.remove(index);
+            alert.dismissed_at_ms = Some(now_ms);
+            self.remember(alert);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn dismiss_oldest(&mut self, now_ms: u64) -> Option<Alert> {
+        if self.queued.is_empty() {
+            return None;
+        }
+        let mut alert = self.queued.remove(0);
+        alert.dismissed_at_ms = Some(now_ms);
+        self.remember(alert.clone());
+        Some(alert)
+    }
+
+    pub fn clear(&mut self, now_ms: u64) -> usize {
+        let count = self.queued.len();
+        let drained = std::mem::take(&mut self.queued);
+        for mut alert in drained {
+            alert.dismissed_at_ms = Some(now_ms);
+            self.remember(alert);
+        }
+        count
+    }
+
+    pub fn history(&self) -> &[Alert] {
+        &self.history
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.queued.len()
+    }
+
+    fn remember(&mut self, alert: Alert) {
+        self.history.push(alert);
+        if self.history.len() > MAX_HISTORY {
+            let excess = self.history.len() - MAX_HISTORY;
+            self.history.drain(0..excess);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AlertError {
+    #[error("alert must have a title or body")]
+    Empty,
+}
+
+fn sanitize(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect()
+}
+
+fn first_line(value: &str) -> String {
+    value.lines().next().unwrap_or(value).trim().to_owned()
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_owned();
+    }
+    let mut truncated: String = value.chars().take(max.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_uses_body_as_title_fallback() {
+        let request = AlertRequest {
+            body: "Build finished\nall green".into(),
+            ..Default::default()
+        };
+        let alert = request.into_alert(1_000).unwrap();
+        assert_eq!(alert.title, "Build finished");
+        assert_eq!(alert.body, "Build finished\nall green");
+        assert_eq!(alert.source, "api");
+        assert!(alert.is_active(2_000));
+    }
+
+    #[test]
+    fn empty_request_is_rejected() {
+        assert_eq!(
+            AlertRequest::default().into_alert(0).unwrap_err(),
+            AlertError::Empty
+        );
+    }
+
+    #[test]
+    fn ttl_is_clamped() {
+        let alert = AlertRequest {
+            title: "hi".into(),
+            ttl_seconds: Some(0),
+            ..Default::default()
+        }
+        .into_alert(0)
+        .unwrap();
+        assert_eq!(alert.expires_at_ms, 1_000);
+    }
+
+    #[test]
+    fn text_is_trimmed_and_control_chars_removed() {
+        let alert = AlertRequest {
+            title: "  hello\u{0007} world  ".to_string(),
+            body: "x".repeat(2_000),
+            ..Default::default()
+        }
+        .into_alert(0)
+        .unwrap();
+        assert_eq!(alert.title, "hello world");
+        assert_eq!(alert.body.chars().count(), MAX_ALERT_BODY);
+        assert!(alert.body.ends_with('…'));
+    }
+
+    #[test]
+    fn center_expires_and_dismisses_without_leaking_queue() {
+        let mut center = AlertCenter::new();
+        let first = center.push(AlertRequest::info("one", "a"), 0).unwrap();
+        let second = center.push(AlertRequest::info("two", "b"), 0).unwrap();
+        assert_eq!(center.active(10).len(), 2);
+        assert!(center.dismiss(&first.id, 20));
+        let active = center.active(30);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, second.id);
+        assert_eq!(center.active(30_000).len(), 0);
+        assert_eq!(center.history().len(), 2);
+    }
+
+    #[test]
+    fn queue_is_bounded() {
+        let mut center = AlertCenter::new();
+        for i in 0..(MAX_QUEUED_ALERTS + 5) {
+            center
+                .push(AlertRequest::info(format!("alert {i}"), "body"), 0)
+                .unwrap();
+        }
+        assert_eq!(center.queued_count(), MAX_QUEUED_ALERTS);
+        assert!(center.history().len() >= 5);
+    }
+
+    #[test]
+    fn severity_deserializes_aliases_and_serializes_stably() {
+        let warning: Severity = serde_json::from_str("\"warning\"").unwrap();
+        assert_eq!(warning, Severity::Warning);
+        let alias: Severity = serde_json::from_str("\"warn\"").unwrap();
+        assert_eq!(alias, Severity::Warning);
+        assert_eq!(
+            serde_json::to_string(&Severity::Success).unwrap(),
+            "\"success\""
+        );
+    }
+
+    #[test]
+    fn remaining_fraction_moves_towards_zero() {
+        let alert = AlertRequest {
+            title: "hi".into(),
+            ttl_seconds: Some(10),
+            ..Default::default()
+        }
+        .into_alert(0)
+        .unwrap();
+        assert!((alert.remaining_fraction(0) - 1.0).abs() < f32::EPSILON);
+        assert!((alert.remaining_fraction(5_000) - 0.5).abs() < 0.001);
+        assert_eq!(alert.remaining_fraction(20_000), 0.0);
+    }
+
+    #[test]
+    fn alert_json_accepts_message_alias() {
+        let request: AlertRequest =
+            serde_json::from_str(r#"{"message":"Build done","severity":"success"}"#).unwrap();
+        assert_eq!(request.body, "Build done");
+        assert_eq!(request.severity, Severity::Success);
+    }
+}
