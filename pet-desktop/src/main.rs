@@ -1,20 +1,72 @@
-use gtk::prelude::*;
-use gtk4 as gtk;
-#[cfg(feature = "layer-shell")]
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell as _};
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 use pet_core::{
     default_state_path, load_pet, save_pet, unix_millis, Action, Pet, Species, DEFAULT_LISTEN_ADDR,
     DEFAULT_PET_NAME,
 };
-use pet_render::{Frame, Renderer, Scene};
+use pet_render::{Menu, Renderer, Scene};
 use pet_server::{spawn, ServerOptions, Service};
-use std::cell::{Cell, RefCell};
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    delegate_dispatch2, delegate_registry,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::EventLoop,
+        calloop_wayland_source::WaylandSource,
+        client::{
+            globals::{registry_queue_init, GlobalList},
+            protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+            Connection, QueueHandle,
+        },
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm, ShmHandler},
+};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 const APP_ID: &str = "me.shylock.Pet";
+const MENU_TITLE: &str = "What should we do?";
+const MENU_ITEMS: [&str; 9] = [
+    "Feed",
+    "Play",
+    "Cuddle",
+    "Nap",
+    "Wake",
+    "Clean",
+    "Dance",
+    "Dismiss all alerts",
+    "Quit pet",
+];
+const MENU_ACTIONS: [Action; 7] = [
+    Action::Feed,
+    Action::Play,
+    Action::Cuddle,
+    Action::Sleep,
+    Action::Wake,
+    Action::Clean,
+    Action::Dance,
+];
+const MENU_SEPARATOR_BEFORE: usize = 7;
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 
 struct Options {
     listen: String,
@@ -50,6 +102,24 @@ impl Default for Options {
                 .unwrap_or(1.0),
             layer_shell: true,
             no_http: false,
+        }
+    }
+}
+
+struct ActivateOptions {
+    state_file: PathBuf,
+    persist: bool,
+    scale: f32,
+    layer_shell: bool,
+}
+
+impl Options {
+    fn clone_for_activate(&self) -> ActivateOptions {
+        ActivateOptions {
+            state_file: self.state_file.clone(),
+            persist: self.persist,
+            scale: self.scale,
+            layer_shell: self.layer_shell,
         }
     }
 }
@@ -106,313 +176,508 @@ fn run() -> Result<(), String> {
     }
     println!("pet-desktop: state file {}", options.state_file.display());
 
-    let app = gtk::Application::builder().application_id(APP_ID).build();
-    let service_for_activate = Arc::clone(&service);
-    let options_for_activate = options.clone_for_activate();
-    let window_holder: Rc<RefCell<Option<gtk::ApplicationWindow>>> = Rc::new(RefCell::new(None));
+    let connection = Connection::connect_to_env()
+        .map_err(|error| format!("could not connect to a Wayland compositor: {error}"))?;
+    let (globals, event_queue) = registry_queue_init(&connection)
+        .map_err(|error| format!("could not enumerate Wayland globals: {error}"))?;
+    let qh = event_queue.handle();
+    let mut event_loop: EventLoop<App> =
+        EventLoop::try_new().map_err(|error| format!("could not create event loop: {error}"))?;
+    WaylandSource::new(connection, event_queue)
+        .insert(event_loop.handle())
+        .map_err(|error| format!("could not register Wayland event source: {error}"))?;
 
-    app.connect_activate(move |app| {
-        if let Some(window) = window_holder.borrow().as_ref() {
-            window.present();
-            return;
+    let mut app = App::new(
+        &globals,
+        &qh,
+        &options.clone_for_activate(),
+        Arc::clone(&service),
+    )?;
+    let mut last_render = 0u64;
+    let mut last_save = now;
+    while !app.exit {
+        event_loop
+            .dispatch(Duration::from_millis(16), &mut app)
+            .map_err(|error| format!("Wayland event loop failed: {error}"))?;
+        let now = unix_millis();
+        app.service.tick(now);
+        if app.persist && now.saturating_sub(last_save) >= 30_000 {
+            app.save();
+            last_save = now;
         }
-        let window = build_window(app, &service_for_activate, &options_for_activate);
-        *window_holder.borrow_mut() = Some(window);
-    });
-
-    let service_for_shutdown = Arc::clone(&service);
-    let state_file = options.state_file.clone();
-    let persist = options.persist;
-    app.connect_shutdown(move |_| {
-        if persist {
-            let pet = service_for_shutdown.pet(unix_millis());
-            if let Err(error) = save_pet(&state_file, &pet) {
-                eprintln!("pet-desktop: could not save state: {error}");
+        if app.needs_draw || now.saturating_sub(last_render) >= 33 {
+            if let Err(error) = app.draw(&qh) {
+                eprintln!("pet-desktop: could not draw frame: {error}");
             }
+            app.needs_draw = false;
+            last_render = now;
         }
-    });
-
-    let status = app.run_with_args(&["pet-desktop"]);
+    }
+    app.save();
     if let Some(server) = server {
         server.shutdown();
-    }
-    if status != gtk::glib::ExitCode::SUCCESS {
-        return Err(format!("GTK exited with {status:?}"));
     }
     Ok(())
 }
 
-#[cfg(feature = "layer-shell")]
-fn setup_layer_shell(window: &gtk::ApplicationWindow, enabled: bool) -> bool {
-    let supported = enabled
-        && std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && gtk4_layer_shell::is_supported();
-    if supported {
-        window.init_layer_shell();
-        window.set_namespace(Some("pet"));
-        window.set_layer(Layer::Overlay);
-        window.set_anchor(Edge::Bottom, true);
-        window.set_anchor(Edge::Right, true);
-        window.set_margin(Edge::Bottom, 24);
-        window.set_margin(Edge::Right, 24);
-        window.set_exclusive_zone(0);
-        window.set_keyboard_mode(KeyboardMode::None);
+enum Shell {
+    Layer(LayerSurface),
+    Window(Window),
+}
+
+impl Shell {
+    fn surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Self::Layer(layer) => layer.wl_surface(),
+            Self::Window(window) => window.wl_surface(),
+        }
     }
-    supported
+
+    fn commit(&self) {
+        match self {
+            Self::Layer(layer) => layer.commit(),
+            Self::Window(window) => window.commit(),
+        }
+    }
 }
 
-#[cfg(not(feature = "layer-shell"))]
-fn setup_layer_shell(_window: &gtk::ApplicationWindow, _enabled: bool) -> bool {
-    false
+#[derive(Clone, Copy)]
+struct OpenMenu {
+    origin: (f32, f32),
+    hovered: Option<usize>,
 }
 
-struct ActivateOptions {
+struct App {
+    registry_state: RegistryState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    shm: Shm,
+    pool: SlotPool,
+    renderer: Renderer,
+    service: Arc<Service>,
+    shell: Shell,
+    configured: bool,
+    needs_draw: bool,
+    exit: bool,
+    pointer: Option<wl_pointer::WlPointer>,
+    pointer_position: (f64, f64),
+    menu: Option<OpenMenu>,
+    last_tap_ms: u64,
     state_file: PathBuf,
     persist: bool,
-    scale: f32,
-    layer_shell: bool,
 }
 
-impl Options {
-    fn clone_for_activate(&self) -> ActivateOptions {
-        ActivateOptions {
-            state_file: self.state_file.clone(),
-            persist: self.persist,
-            scale: self.scale,
-            layer_shell: self.layer_shell,
+impl App {
+    fn new(
+        globals: &GlobalList,
+        qh: &QueueHandle<Self>,
+        options: &ActivateOptions,
+        service: Arc<Service>,
+    ) -> Result<Self, String> {
+        let renderer = match Renderer::new(options.scale) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                eprintln!("pet-desktop: {error}; using 1x scale");
+                Renderer::new(1.0).map_err(|error| error.to_string())?
+            }
+        };
+        let width = renderer.width();
+        let height = renderer.height();
+        let shm = Shm::bind(globals, qh).map_err(|error| format!("wl_shm unavailable: {error}"))?;
+        let pool = SlotPool::new((width * height * 4) as usize, &shm)
+            .map_err(|error| format!("could not allocate shared memory: {error}"))?;
+        let compositor = CompositorState::bind(globals, qh)
+            .map_err(|error| format!("wl_compositor unavailable: {error}"))?;
+        let surface = compositor.create_surface(qh);
+
+        let layer_shell_enabled = options.layer_shell && cfg!(feature = "layer-shell");
+        let layer_shell = if layer_shell_enabled {
+            match LayerShell::bind(globals, qh) {
+                Ok(layer_shell) => Some(layer_shell),
+                Err(error) => {
+                    eprintln!(
+                        "pet-desktop: Wayland layer-shell unavailable ({error}); using a normal window"
+                    );
+                    None
+                }
+            }
+        } else {
+            if options.layer_shell && !cfg!(feature = "layer-shell") {
+                eprintln!("pet-desktop: built without layer-shell support; using a normal window");
+            }
+            None
+        };
+
+        let shell = if let Some(layer_shell) = layer_shell {
+            let layer =
+                layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("pet"), None);
+            layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
+            layer.set_margin(0, 24, 24, 0);
+            layer.set_exclusive_zone(0);
+            // The pet is a passive overlay: it must never take keyboard focus or
+            // swallow keystrokes meant for the application underneath it.
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_size(width, height);
+            layer.commit();
+            Shell::Layer(layer)
+        } else {
+            if options.layer_shell && cfg!(feature = "layer-shell") {
+                eprintln!("pet-desktop: using a normal undecorated window");
+            }
+            let xdg_shell = XdgShell::bind(globals, qh)
+                .map_err(|error| format!("xdg-shell unavailable: {error}"))?;
+            let window = xdg_shell.create_window(surface, WindowDecorations::None, qh);
+            window.set_title("Pet");
+            window.set_app_id(APP_ID);
+            window.set_min_size(Some((width, height)));
+            window.set_max_size(Some((width, height)));
+            window.commit();
+            Shell::Window(window)
+        };
+
+        Ok(Self {
+            registry_state: RegistryState::new(globals),
+            output_state: OutputState::new(globals, qh),
+            seat_state: SeatState::new(globals, qh),
+            shm,
+            pool,
+            renderer,
+            service,
+            shell,
+            configured: false,
+            needs_draw: true,
+            exit: false,
+            pointer: None,
+            pointer_position: (0.0, 0.0),
+            menu: None,
+            last_tap_ms: 0,
+            state_file: options.state_file.clone(),
+            persist: options.persist,
+        })
+    }
+
+    fn menu(&self, open: OpenMenu) -> Menu<'static> {
+        Menu {
+            title: MENU_TITLE,
+            items: &MENU_ITEMS,
+            separator_before: Some(MENU_SEPARATOR_BEFORE),
+            hovered: open.hovered,
+            origin: open.origin,
         }
     }
-}
 
-fn build_window(
-    app: &gtk::Application,
-    service: &Arc<Service>,
-    options: &ActivateOptions,
-) -> gtk::ApplicationWindow {
-    let renderer = match Renderer::new(options.scale) {
-        Ok(renderer) => Rc::new(renderer),
-        Err(error) => {
-            eprintln!("pet-desktop: {error}; using 1x scale");
-            Rc::new(Renderer::new(1.0).expect("bundled font"))
-        }
-    };
-    let width = renderer.width() as i32;
-    let height = renderer.height() as i32;
-
-    let window = gtk::ApplicationWindow::builder()
-        .application(app)
-        .title("Pet")
-        .decorated(false)
-        .resizable(false)
-        // The pet is a passive overlay: it must never take keyboard focus or
-        // swallow keystrokes meant for the application underneath it.
-        .focusable(false)
-        .default_width(width)
-        .default_height(height)
-        .build();
-    window.set_size_request(width, height);
-
-    install_css();
-
-    let area = gtk::DrawingArea::new();
-    area.set_content_width(width);
-    area.set_content_height(height);
-    area.set_size_request(width, height);
-    area.set_hexpand(false);
-    area.set_vexpand(false);
-    window.set_child(Some(&area));
-
-    let use_layer_shell = setup_layer_shell(&window, options.layer_shell);
-    if !use_layer_shell {
-        eprintln!(
-            "pet-desktop: Wayland layer-shell unavailable; using a normal undecorated window"
-        );
+    fn logical_position(&self) -> (f32, f32) {
+        (
+            self.pointer_position.0 as f32 / self.renderer.scale(),
+            self.pointer_position.1 as f32 / self.renderer.scale(),
+        )
     }
 
-    let renderer_for_draw = Rc::clone(&renderer);
-    let service_for_draw = Arc::clone(service);
-    area.set_draw_func(move |_, context, _, _| {
+    fn menu_hit(&self, open: OpenMenu) -> Option<usize> {
+        let (x, y) = self.logical_position();
+        self.renderer.menu_hit(&self.menu(open), x, y)
+    }
+
+    fn choose_menu(&mut self, index: usize) {
         let now = unix_millis();
-        let state = service_for_draw.snapshot(now);
+        match index {
+            0..=6 => {
+                self.service.interact(MENU_ACTIONS[index], now);
+            }
+            7 => {
+                self.service.clear_alerts(now);
+            }
+            8 => self.exit = true,
+            _ => {}
+        }
+        self.menu = None;
+        self.needs_draw = true;
+    }
+
+    fn save(&self) {
+        if !self.persist {
+            return;
+        }
+        let pet = self.service.pet(unix_millis());
+        if let Err(error) = save_pet(&self.state_file, &pet) {
+            eprintln!("pet-desktop: could not save state: {error}");
+        }
+    }
+
+    fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
+        if !self.configured {
+            return Ok(());
+        }
+        let now = unix_millis();
+        let state = self.service.snapshot(now);
         let scene = Scene {
             pet: &state.pet,
             alerts: &state.alerts,
             now_ms: now,
         };
-        let frame = renderer_for_draw.render(&scene);
-        paint_frame(context, &frame);
-    });
-
-    // Keep the animation and passive simulation moving.
-    let area_for_tick = area.clone();
-    let service_for_tick = Arc::clone(service);
-    let save_path = options.state_file.clone();
-    let persist = options.persist;
-    let last_save = Rc::new(Cell::new(unix_millis()));
-    gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
-        let now = unix_millis();
-        let pet = service_for_tick.tick(now);
-        if persist && now.saturating_sub(last_save.get()) >= 30_000 {
-            if let Err(error) = save_pet(&save_path, &pet) {
-                eprintln!("pet-desktop: could not save state: {error}");
-            }
-            last_save.set(now);
-        }
-        area_for_tick.queue_draw();
-        gtk::glib::ControlFlow::Continue
-    });
-
-    let popover = build_menu(&window, service, &area);
-
-    // Left click: dismiss a visible alert, otherwise cuddle the pet.
-    let click = gtk::GestureClick::new();
-    click.set_button(1);
-    let service_for_click = Arc::clone(service);
-    let popover_for_click = popover.clone();
-    let scale_for_click = renderer.scale();
-    click.connect_pressed(move |gesture, presses, _x, y| {
-        let button = gesture.current_button();
-        if button == 3 {
-            popover_for_click.popup();
-            return;
-        }
-        if button != 1 {
-            return;
-        }
-        let now = unix_millis();
-        let state = service_for_click.snapshot(now);
-        // The bubble occupies the upper part of the canvas. Clicking it
-        // dismisses the oldest alert; clicking the pet gives affection.
-        if !state.alerts.is_empty() && y < 250.0 * f64::from(scale_for_click) {
-            service_for_click.dismiss_oldest(now);
-        } else if presses >= 2 {
-            service_for_click.interact(Action::Feed, now);
+        let frame = if let Some(open) = self.menu {
+            self.renderer.render_menu(&scene, &self.menu(open))
         } else {
-            service_for_click.interact(Action::Cuddle, now);
-        }
-    });
-    area.add_controller(click);
-
-    // Right-click opens the action menu.
-    let right_click = gtk::GestureClick::new();
-    right_click.set_button(3);
-    let popover_for_right = popover.clone();
-    right_click.connect_pressed(move |gesture, _, x, y| {
-        gesture.set_state(gtk::EventSequenceState::Claimed);
-        popover_for_right
-            .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover_for_right.popup();
-    });
-    area.add_controller(right_click);
-
-    window.present();
-    window
-}
-
-fn build_menu(
-    window: &gtk::ApplicationWindow,
-    service: &Arc<Service>,
-    area: &gtk::DrawingArea,
-) -> gtk::Popover {
-    let popover = gtk::Popover::new();
-    popover.set_has_arrow(true);
-    popover.set_parent(area);
-
-    let container = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    container.set_margin_top(8);
-    container.set_margin_bottom(8);
-    container.set_margin_start(8);
-    container.set_margin_end(8);
-
-    let title = gtk::Label::new(Some("What should we do?"));
-    title.add_css_class("menu-title");
-    container.append(&title);
-
-    for action in [
-        Action::Feed,
-        Action::Play,
-        Action::Cuddle,
-        Action::Sleep,
-        Action::Wake,
-        Action::Clean,
-        Action::Dance,
-    ] {
-        let button = gtk::Button::with_label(action.label());
-        button.set_hexpand(true);
-        let service = Arc::clone(service);
-        let popover_for_button = popover.clone();
-        button.connect_clicked(move |_| {
-            service.interact(action, unix_millis());
-            popover_for_button.popdown();
-        });
-        container.append(&button);
-    }
-
-    let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
-    container.append(&separator);
-
-    let dismiss = gtk::Button::with_label("Dismiss all alerts");
-    let service_for_dismiss = Arc::clone(service);
-    let popover_for_dismiss = popover.clone();
-    dismiss.connect_clicked(move |_| {
-        service_for_dismiss.clear_alerts(unix_millis());
-        popover_for_dismiss.popdown();
-    });
-    container.append(&dismiss);
-
-    let quit = gtk::Button::with_label("Quit pet");
-    let window_for_quit = window.clone();
-    let popover_for_quit = popover.clone();
-    quit.connect_clicked(move |_| {
-        popover_for_quit.popdown();
-        window_for_quit.close();
-    });
-    container.append(&quit);
-
-    popover.set_child(Some(&container));
-    popover
-}
-
-fn install_css() {
-    let Some(display) = gtk::gdk::Display::default() else {
-        return;
-    };
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(
-        "window, window.background, drawingarea { background: transparent; }\n\
-         popover > contents { background: #2b2436; color: #f7f1e8; border-radius: 12px; padding: 4px; }\n\
-         popover button { background: transparent; color: #f7f1e8; border-radius: 8px; padding: 7px 12px; }\n\
-         popover button:hover { background: rgba(255,255,255,0.12); }\n\
-         popover .menu-title { font-weight: bold; opacity: 0.75; padding: 4px 8px; }\n",
-    );
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-}
-
-fn paint_frame(context: &gtk::cairo::Context, frame: &Frame) {
-    let Ok(mut surface) = gtk::cairo::ImageSurface::create(
-        gtk::cairo::Format::ARgb32,
-        frame.width as i32,
-        frame.height as i32,
-    ) else {
-        return;
-    };
-    let bytes = frame.bgra_bytes();
-    {
-        let Ok(mut data) = surface.data() else {
-            return;
+            self.renderer.render(&scene)
         };
-        if data.len() < bytes.len() {
-            return;
+        let width = frame.width as i32;
+        let height = frame.height as i32;
+        let (buffer, canvas) = self
+            .pool
+            .create_buffer(width, height, width * 4, wl_shm::Format::Argb8888)
+            .map_err(|error| format!("could not create Wayland buffer: {error}"))?;
+        for (destination, source) in canvas.chunks_exact_mut(4).zip(frame.rgba().chunks_exact(4)) {
+            destination[0] = source[2];
+            destination[1] = source[1];
+            destination[2] = source[0];
+            destination[3] = source[3];
         }
-        data[..bytes.len()].copy_from_slice(&bytes);
+        let surface = self.shell.surface();
+        surface.damage_buffer(0, 0, width, height);
+        surface.frame(qh, FrameCallbackData(surface.clone()));
+        buffer
+            .attach_to(surface)
+            .map_err(|error| format!("could not attach Wayland buffer: {error}"))?;
+        self.shell.commit();
+        Ok(())
     }
-    surface.mark_dirty();
-    let _ = context.set_source_surface(&surface, 0.0, 0.0);
-    let _ = context.paint();
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_factor: i32,
+    ) {
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+        self.needs_draw = true;
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _layer: &LayerSurface,
+        _configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        if !self.configured {
+            self.configured = true;
+            self.needs_draw = true;
+        }
+    }
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _window: &Window) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _window: &Window,
+        _configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        if !self.configured {
+            self.configured = true;
+            self.needs_draw = true;
+        }
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            if let Some(pointer) = self.pointer.take() {
+                pointer.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if event.surface != *self.shell.surface() {
+                continue;
+            }
+            self.pointer_position = (event.position.0, event.position.1);
+            match event.kind {
+                PointerEventKind::Motion { .. } => {
+                    if let Some(mut open) = self.menu {
+                        let hovered = self.menu_hit(open);
+                        if hovered != open.hovered {
+                            open.hovered = hovered;
+                            self.menu = Some(open);
+                            self.needs_draw = true;
+                        }
+                    }
+                }
+                PointerEventKind::Press { button, .. } => {
+                    let now = unix_millis();
+                    if button == BTN_RIGHT {
+                        let (x, y) = self.logical_position();
+                        self.menu = Some(OpenMenu {
+                            origin: (x, y),
+                            hovered: None,
+                        });
+                        self.needs_draw = true;
+                        continue;
+                    }
+                    if button != BTN_LEFT {
+                        continue;
+                    }
+                    let (_, y) = self.pointer_position;
+                    if let Some(open) = self.menu {
+                        if let Some(index) = self.menu_hit(open) {
+                            self.choose_menu(index);
+                        } else {
+                            self.menu = None;
+                            self.needs_draw = true;
+                        }
+                        continue;
+                    }
+                    let state = self.service.snapshot(now);
+                    if !state.alerts.is_empty() && y < 250.0 * f64::from(self.renderer.scale()) {
+                        self.service.dismiss_oldest(now);
+                    } else if now.saturating_sub(self.last_tap_ms) < 380 {
+                        self.service.interact(Action::Feed, now);
+                    } else {
+                        self.service.interact(Action::Cuddle, now);
+                    }
+                    self.last_tap_ms = now;
+                    self.needs_draw = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_registry!(App);
+delegate_dispatch2!(App);
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+
+    registry_handlers![OutputState, SeatState];
 }
 
 fn parse_args() -> Result<Options, String> {

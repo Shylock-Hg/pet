@@ -2,9 +2,9 @@
 
 //! Cross-platform software renderer.
 //!
-//! A frame is an RGBA8, premultiplied-alpha bitmap.  The GTK/Wayland frontend
-//! copies it into a Cairo surface, while the Android frontend copies it into a
-//! `softbuffer` surface.  Keeping rendering here means the pet looks identical
+//! A frame is an RGBA8, premultiplied-alpha bitmap.  The Wayland frontend
+//! copies it into a `wl_shm` buffer, while the Android frontend copies it into
+//! a `softbuffer` surface.  Keeping rendering here means the pet looks identical
 //! on every platform and can be snapshot-tested without a display server.
 
 use fontdue::{Font, FontSettings};
@@ -24,6 +24,13 @@ const BUBBLE_Y: f32 = 12.0;
 const BUBBLE_PAD: f32 = 13.0;
 const PET_CX: f32 = LOGICAL_WIDTH / 2.0;
 const PET_CY: f32 = 268.0;
+
+const MENU_WIDTH: f32 = 210.0;
+const MENU_MARGIN: f32 = 6.0;
+const MENU_PAD: f32 = 8.0;
+const MENU_HEADER_HEIGHT: f32 = 30.0;
+const MENU_ITEM_HEIGHT: f32 = 27.0;
+const MENU_SEPARATOR_HEIGHT: f32 = 9.0;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
@@ -63,8 +70,8 @@ impl Frame {
             .collect()
     }
 
-    /// Convert to native-endian `ARGB32` bytes for Cairo on little-endian
-    /// machines (BGRA byte order with premultiplied channels).
+    /// Convert to native-endian `ARGB32` bytes for little-endian Wayland
+    /// `wl_shm` `ARGB8888` buffers (BGRA byte order).
     pub fn bgra_bytes(&self) -> Vec<u8> {
         let mut output = Vec::with_capacity(self.pixels.len());
         for rgba in self.pixels.chunks_exact(4) {
@@ -93,6 +100,51 @@ pub struct Scene<'a> {
     pub pet: &'a Pet,
     pub alerts: &'a [Alert],
     pub now_ms: u64,
+}
+
+/// A small action menu drawn over the pet canvas.
+#[derive(Debug, Clone, Copy)]
+pub struct Menu<'a> {
+    pub title: &'a str,
+    pub items: &'a [&'a str],
+    /// Draw a separator immediately before this item index.
+    pub separator_before: Option<usize>,
+    pub hovered: Option<usize>,
+    /// Where the user opened the menu, in logical canvas coordinates.
+    pub origin: (f32, f32),
+}
+
+/// Placement of a [`Menu`] and its rows in logical canvas coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuLayout {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub item_count: usize,
+    pub separator_before: Option<usize>,
+}
+
+impl MenuLayout {
+    /// The canvas-space rectangle of one menu row.
+    pub fn item_rect(&self, index: usize) -> Option<(f32, f32, f32, f32)> {
+        if index >= self.item_count {
+            return None;
+        }
+        let separator = if self.separator_before.is_some_and(|before| index >= before) {
+            MENU_SEPARATOR_HEIGHT
+        } else {
+            0.0
+        };
+        let y =
+            self.y + MENU_PAD + MENU_HEADER_HEIGHT + index as f32 * MENU_ITEM_HEIGHT + separator;
+        Some((
+            self.x + MENU_PAD,
+            y,
+            self.width - MENU_PAD * 2.0,
+            MENU_ITEM_HEIGHT,
+        ))
+    }
 }
 
 /// Renderer owns the parsed fonts so the desktop and Android loops can render
@@ -148,6 +200,136 @@ impl Renderer {
                 alert,
                 scene.alerts.len().saturating_sub(1),
                 transform,
+            );
+        }
+
+        Frame {
+            width: pixmap.width(),
+            height: pixmap.height(),
+            pixels: pixmap.data().to_vec(),
+        }
+    }
+
+    /// Place a menu near its origin while keeping the whole panel on the canvas.
+    pub fn menu_layout(&self, menu: &Menu<'_>) -> MenuLayout {
+        let item_count = menu.items.len();
+        let separator = if menu
+            .separator_before
+            .is_some_and(|index| index < item_count)
+        {
+            MENU_SEPARATOR_HEIGHT
+        } else {
+            0.0
+        };
+        let height =
+            MENU_PAD * 2.0 + MENU_HEADER_HEIGHT + item_count as f32 * MENU_ITEM_HEIGHT + separator;
+        let max_x = (LOGICAL_WIDTH - MENU_WIDTH - MENU_MARGIN).max(MENU_MARGIN);
+        let max_y = (LOGICAL_HEIGHT - height - MENU_MARGIN).max(MENU_MARGIN);
+        let x = (menu.origin.0 - MENU_WIDTH / 2.0).clamp(MENU_MARGIN, max_x);
+        let y = (menu.origin.1 - height / 2.0).clamp(MENU_MARGIN, max_y);
+        MenuLayout {
+            x,
+            y,
+            width: MENU_WIDTH,
+            height,
+            item_count,
+            separator_before: menu.separator_before.filter(|index| *index < item_count),
+        }
+    }
+
+    /// Return the row under a logical canvas coordinate, if any.
+    pub fn menu_hit(&self, menu: &Menu<'_>, x: f32, y: f32) -> Option<usize> {
+        let layout = self.menu_layout(menu);
+        (0..layout.item_count).find(|index| {
+            layout
+                .item_rect(*index)
+                .is_some_and(|(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
+        })
+    }
+
+    /// Render the pet and alert bubble, then draw a menu over the canvas.
+    pub fn render_menu(&self, scene: &Scene<'_>, menu: &Menu<'_>) -> Frame {
+        let base = self.render(scene);
+        let width = base.width;
+        let height = base.height;
+        let Some(size) = tiny_skia::IntSize::from_wh(width, height) else {
+            return base;
+        };
+        let Some(mut pixmap) = Pixmap::from_vec(base.pixels, size) else {
+            return self.render(scene);
+        };
+        let transform = Transform::from_scale(self.scale, self.scale);
+        let layout = self.menu_layout(menu);
+
+        // Dim the canvas so the menu reads clearly against the pet and alerts.
+        let dim = rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0);
+        fill_path(&mut pixmap, &dim, color(20, 16, 28, 0.20), transform);
+
+        let shadow = rounded_rect(
+            layout.x + 2.0,
+            layout.y + 4.0,
+            layout.width,
+            layout.height,
+            13.0,
+        );
+        fill_path(&mut pixmap, &shadow, color(8, 6, 14, 0.32), transform);
+
+        let panel = rounded_rect(layout.x, layout.y, layout.width, layout.height, 13.0);
+        fill_path(&mut pixmap, &panel, color(43, 36, 54, 0.98), transform);
+        stroke_path(
+            &mut pixmap,
+            &panel,
+            color(255, 255, 255, 0.14),
+            1.0,
+            transform,
+        );
+
+        draw_text(
+            &mut pixmap,
+            &self.bold,
+            menu.title,
+            layout.x + MENU_PAD + 2.0,
+            layout.y + MENU_PAD + 6.0,
+            12.5,
+            self.scale,
+            [255, 255, 255],
+            0.72,
+        );
+
+        for (index, label) in menu.items.iter().enumerate() {
+            let Some((x, y, item_width, item_height)) = layout.item_rect(index) else {
+                continue;
+            };
+            if menu.separator_before == Some(index) {
+                if let Some(line) = line_path(
+                    layout.x + MENU_PAD,
+                    y - MENU_SEPARATOR_HEIGHT / 2.0,
+                    layout.x + layout.width - MENU_PAD,
+                    y - MENU_SEPARATOR_HEIGHT / 2.0,
+                ) {
+                    stroke_path(
+                        &mut pixmap,
+                        &line,
+                        color(255, 255, 255, 0.13),
+                        1.0,
+                        transform,
+                    );
+                }
+            }
+            if menu.hovered == Some(index) {
+                let row = rounded_rect(x, y, item_width, item_height, 8.0);
+                fill_path(&mut pixmap, &row, color(255, 255, 255, 0.12), transform);
+            }
+            draw_text(
+                &mut pixmap,
+                &self.regular,
+                label,
+                x + 8.0,
+                y + 6.0,
+                12.0,
+                self.scale,
+                [247, 241, 232],
+                1.0,
             );
         }
 
@@ -1264,5 +1446,57 @@ mod tests {
                 assert!(frame.pixels.iter().skip(3).step_by(4).any(|a| *a > 0));
             }
         }
+    }
+
+    #[test]
+    fn menu_layout_stays_on_canvas_and_hit_tests_rows() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let items = ["Feed", "Play", "Quit pet"];
+        let menu = Menu {
+            title: "What should we do?",
+            items: &items,
+            separator_before: Some(2),
+            hovered: None,
+            origin: (10_000.0, 10_000.0),
+        };
+        let layout = renderer.menu_layout(&menu);
+        assert!(layout.x >= 0.0);
+        assert!(layout.y >= 0.0);
+        assert!(layout.x + layout.width <= LOGICAL_WIDTH);
+        assert!(layout.y + layout.height <= LOGICAL_HEIGHT);
+
+        for index in 0..items.len() {
+            let (x, y, width, height) = layout.item_rect(index).unwrap();
+            assert_eq!(
+                renderer.menu_hit(&menu, x + width / 2.0, y + height / 2.0),
+                Some(index)
+            );
+        }
+        assert_eq!(renderer.menu_hit(&menu, 0.0, 0.0), None);
+        assert_eq!(layout.item_rect(items.len()), None);
+    }
+
+    #[test]
+    fn menu_render_changes_the_frame() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let pet = pet();
+        let scene = Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 1_000,
+        };
+        let items = ["Feed", "Play", "Quit pet"];
+        let menu = Menu {
+            title: "What should we do?",
+            items: &items,
+            separator_before: Some(2),
+            hovered: Some(1),
+            origin: (170.0, 268.0),
+        };
+        let plain = renderer.render(&scene);
+        let with_menu = renderer.render_menu(&scene, &menu);
+        assert_eq!(plain.width, with_menu.width);
+        assert_eq!(plain.height, with_menu.height);
+        assert_ne!(plain.pixels, with_menu.pixels);
     }
 }

@@ -1,8 +1,8 @@
 # pet
 
-A small desktop virtual pet written entirely in Rust. It lives on a Wayland
-desktop in a transparent, always-on-top `wlr-layer-shell` surface, reacts to
-clicks, and can show alerts sent by any local program over a tiny HTTP API.
+A small desktop virtual pet written in Rust. It lives on a Wayland desktop in
+a transparent, always-on-top `wlr-layer-shell` surface, reacts to clicks, and can
+show alerts sent by any local program over a tiny HTTP API.
 
 ![The pet showing a build-finished alert](docs/screenshot.png)
 
@@ -24,29 +24,31 @@ clicks, and can show alerts sent by any local program over a tiny HTTP API.
 - **Persistence** — state is stored as JSON under `$XDG_STATE_HOME/pet/` (or a
   path of your choice) and saved on exit and periodically.
 
-The desktop uses GTK4 only as the Wayland shell/canvas integration; all pet
-state, behaviour, alert handling, and pixel rendering live in Rust crates in
-this workspace. The Android app has no Kotlin/Java code.
+The Linux desktop frontend is a native Wayland client built with
+`smithay-client-toolkit` and `wayland-client`; it renders into a `wl_shm` buffer.
+No GTK, Qt, or other C GUI toolkit is required. All pet state, behaviour, alert
+handling, and pixel rendering live in Rust crates in this workspace. The Android
+app has no Kotlin/Java code.
 
 ## Quick start (Linux)
 
-Prerequisites: Rust 1.93+, a Wayland compositor that supports
-`wlr-layer-shell` (Sway, Hyprland, Wayfire, KDE Plasma, …), GTK4, and
-gtk4-layer-shell.
+Prerequisites: Rust 1.93+ and a Wayland compositor that supports
+`wlr-layer-shell` (Sway, Hyprland, Wayfire, KDE Plasma, …). No GTK or other
+toolkit development packages are needed.
 
 ```sh
-# Debian/Ubuntu
-sudo apt install build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev
-
 cargo build --release -p pet-desktop
 ./target/release/pet-desktop
 ```
 
-The default `layer-shell` feature needs the gtk4-layer-shell development
-package. To build only the fallback window on a system without it:
+The default `layer-shell` feature enables the floating `wlr-layer-shell`
+surface. If the compositor does not advertise the protocol, the app falls back
+to a normal undecorated `xdg-shell` window and prints a notice. To build without
+layer-shell support at all, or to force the fallback at runtime:
 
 ```sh
 cargo build --release -p pet-desktop --no-default-features
+./target/release/pet-desktop --no-layer-shell
 ```
 
 In another terminal:
@@ -239,7 +241,7 @@ The Wayland desktop app is the fully floating target today.
 | `pet-render` | deterministic tiny-skia sprite/alert renderer |
 | `pet-server` | shared service + dependency-free HTTP API |
 | `pet-client` | small HTTP client used by `petctl` |
-| `pet-desktop` | Wayland GTK4 layer-shell frontend |
+| `pet-desktop` | native Wayland layer-shell frontend |
 | `petd` | headless alert daemon |
 | `petctl` | command-line control |
 | `pet-android` | pure-Rust Android NativeActivity frontend |
@@ -256,10 +258,10 @@ cargo run -p pet-render --example snapshot -- docs/screenshot.png
 ```
 
 The repository CI check validates the layout and whitespace only; the
-self-hosted runner cannot currently provision a Rust toolchain or GTK packages.
-Run the commands below locally (or in CI with those dependencies) for the full
-suite. The GTK desktop frontend needs GTK4/gtk4-layer-shell development
-packages and is smoke-tested on a Wayland machine. To check both desktop paths:
+self-hosted runner cannot currently provision a Rust toolchain or a Wayland
+compositor. Run the commands below locally (or in CI with those dependencies)
+for the full suite. The desktop frontend is smoke-tested on a Wayland machine.
+To check both desktop paths:
 
 ```sh
 cargo check -p pet-desktop

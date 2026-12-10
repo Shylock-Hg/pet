@@ -10,8 +10,8 @@
                     ▼                                       ▼
           ┌──────────────────┐                    ┌──────────────────┐
           │ pet-desktop      │                    │ petd             │
-          │ GTK4 + layer     │                    │ headless daemon  │
-          │ shell, Wayland   │                    │ + persistence    │
+          │ native Wayland   │                    │ headless daemon  │
+          │ + layer shell    │                    │ + persistence    │
           └────────┬─────────┘                    └──────────────────┘
                    │ Scene { Pet, alerts, now }
                    ▼
@@ -48,7 +48,7 @@ RGBA8 premultiplied bitmap. It also embeds Roboto Regular/Bold and does its own
 word wrapping and glyph rasterisation, so no system font or platform text API is
 required.
 
-- GTK/Wayland converts the frame to a Cairo `ARGB32` image surface.
+- The Wayland frontend copies BGRA pixels into a `wl_shm` `ARGB8888` buffer.
 - Android converts it to `0xAARRGGBB` words and alpha-composites it onto a
   background before handing it to `softbuffer`.
 
@@ -58,16 +58,20 @@ image on a headless machine.
 
 ### Wayland layer shell
 
-`pet-desktop` uses GTK4 for the event loop and canvas, and gtk4-layer-shell for
-the actual desktop integration. When both Wayland and the
-`zwlr_layer_shell_v1` protocol are available, it creates a transparent surface
-on the overlay layer anchored to the bottom-right with an exclusive zone of
-zero, so it floats above normal windows without reserving desktop space.
+`pet-desktop` is a native Wayland client: `smithay-client-toolkit` provides the
+`zwlr_layer_shell_v1` and `xdg-shell` bindings, `calloop` drives the event loop,
+and `wayland-client` supplies the protocol objects. The rendered frame is copied
+directly into a shared-memory `wl_shm` buffer, so the desktop binary needs no
+GTK, Qt, Cairo, or other C toolkit. The layer surface uses
+`KeyboardInteractivity::None`, so the pet never takes keyboard focus or swallows
+keystrokes meant for the application underneath it. It is a passive overlay;
+close it with the *Quit pet* menu entry. Pointer input is still used for clicks
+and the action menu, and no keyboard or `libxkbcommon` code is linked.
 
-If layer shell is unavailable (X11, a compositor without the protocol, or
-`--no-layer-shell`), the app falls back to a normal undecorated window and
-prints a notice. The pet remains functional but cannot be guaranteed to stay
-above other windows.
+If layer shell is unavailable (a compositor without the protocol, or
+`--no-layer-shell`), the app falls back to a normal undecorated `xdg-shell`
+window and prints a notice. The pet remains functional but cannot be guaranteed
+to stay above other windows.
 
 The drawing area is the whole 340×360 logical canvas. The transparent region is
 still inside the layer surface, so clicks near the pet are captured by the pet
@@ -90,10 +94,10 @@ also talk to a small proxy if needed.
 
 State is one JSON file. Writes go to a temporary sibling and are atomically
 renamed, so a crash cannot leave a half-written pet. `petd` saves every five
-seconds and on Ctrl-C; the desktop app saves every 30 seconds and on GTK
-shutdown. Android uses its internal data directory and saves on lifecycle
-events. A missing state file starts a fresh pet; a corrupt one is reported and
-replaced with a fresh pet rather than preventing startup.
+seconds and on Ctrl-C; the desktop app saves every 30 seconds and on exit.
+Android uses its internal data directory and saves on lifecycle events. A missing
+state file starts a fresh pet; a corrupt one is reported and replaced with a
+fresh pet rather than preventing startup.
 
 ### Android
 

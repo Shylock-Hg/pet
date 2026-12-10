@@ -9,11 +9,11 @@ repository.workspace = true
 
 [features]
 default = ["layer-shell"]
-layer-shell = ["dep:gtk4-layer-shell"]
+layer-shell = []
 
 [dependencies]
-gtk4 = { version = "0.11", features = ["v4_6"] }
-gtk4-layer-shell = { version = "0.9", optional = true }
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+wayland-client = "0.31"
 pet-core.workspace = true
 pet-render.workspace = true
 pet-server.workspace = true
