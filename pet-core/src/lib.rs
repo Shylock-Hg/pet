@@ -11,7 +11,7 @@ mod time;
 
 pub use alert::{
     Alert, AlertCenter, AlertError, AlertRequest, Severity, DEFAULT_ALERT_TTL_MS, MAX_ALERT_BODY,
-    MAX_ALERT_TITLE,
+    MAX_ALERT_TITLE, MAX_ALERT_URL,
 };
 pub use model::{Action, Mood, Pet, Species};
 pub use store::{default_state_path, load_pet, save_pet};

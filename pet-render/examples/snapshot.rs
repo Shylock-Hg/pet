@@ -24,6 +24,7 @@ fn main() {
         body: "All 42 checks passed. Your pet is proud of you!".into(),
         severity: Severity::Success,
         source: Some("ci".into()),
+        url: None,
         ttl_seconds: Some(60),
     }
     .into_alert(now - 1_500)

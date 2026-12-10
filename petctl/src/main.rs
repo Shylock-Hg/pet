@@ -83,6 +83,7 @@ fn run() -> Result<(), String> {
                     body: body.into(),
                     severity,
                     source: Some("petctl demo".into()),
+                    url: None,
                     ttl_seconds: Some(30),
                 };
                 print_json(client.alert(&request))?;
@@ -122,6 +123,9 @@ fn parse_alert(args: &[String]) -> Result<AlertRequest, String> {
             }
             "--source" => {
                 request.source = Some(next(args, &mut index, "--source")?);
+            }
+            "--link" | "--open" => {
+                request.url = Some(next(args, &mut index, "--link")?);
             }
             "--stdin" => stdin = true,
             flag if flag.starts_with('-') => {
@@ -187,6 +191,7 @@ fn print_help() {
              -s, --severity LEVEL     info|success|warning|error\n\
                  --ttl SECONDS        how long to display (1..86400)\n\
                  --source NAME        source label\n\
+                 --link, --open URL    open URL when the bubble is clicked\n\
                  --stdin              read the body from stdin\n\
            interact <action>          feed|play|cuddle|sleep|wake|clean|dance\n\
            dismiss <id>               dismiss one alert\n\

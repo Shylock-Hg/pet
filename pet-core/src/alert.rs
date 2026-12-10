@@ -3,6 +3,7 @@ use std::fmt;
 
 pub const MAX_ALERT_TITLE: usize = 80;
 pub const MAX_ALERT_BODY: usize = 1_000;
+pub const MAX_ALERT_URL: usize = 2_048;
 pub const DEFAULT_ALERT_TTL_MS: u64 = 20_000;
 const MAX_ALERT_TTL_SECONDS: u64 = 24 * 3_600;
 const MAX_QUEUED_ALERTS: usize = 32;
@@ -69,6 +70,9 @@ pub struct AlertRequest {
     pub severity: Severity,
     #[serde(default)]
     pub source: Option<String>,
+    /// Optional http(s) link opened when the alert bubble is clicked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// How long the alert should stay on screen.  Omitted uses the 20 second
     /// default; values are clamped to 1 second .. 24 hours.
     #[serde(default)]
@@ -115,6 +119,7 @@ impl AlertRequest {
         let title = truncate_chars(&sanitize(&title), MAX_ALERT_TITLE);
         let body = truncate_chars(&sanitize(&body), MAX_ALERT_BODY);
         let source = truncate_chars(&sanitize(self.source.as_deref().unwrap_or("api")), 40);
+        let url = normalize_url(self.url.as_deref())?;
         let ttl_ms = self
             .ttl_seconds
             .map(|seconds| seconds.clamp(1, MAX_ALERT_TTL_SECONDS) * 1_000)
@@ -127,6 +132,7 @@ impl AlertRequest {
             body,
             severity: self.severity,
             source,
+            url,
             created_at_ms,
             expires_at_ms: created_at_ms.saturating_add(ttl_ms),
             dismissed_at_ms: None,
@@ -142,6 +148,9 @@ pub struct Alert {
     pub body: String,
     pub severity: Severity,
     pub source: String,
+    /// Optional http(s) link opened when the alert bubble is clicked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
     #[serde(default)]
@@ -263,6 +272,8 @@ impl AlertCenter {
 pub enum AlertError {
     #[error("alert must have a title or body")]
     Empty,
+    #[error("alert url must be an absolute http:// or https:// URL")]
+    InvalidUrl,
 }
 
 fn sanitize(value: &str) -> String {
@@ -270,6 +281,30 @@ fn sanitize(value: &str) -> String {
         .chars()
         .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
         .collect()
+}
+
+fn normalize_url(raw: Option<&str>) -> Result<Option<String>, AlertError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let url = sanitize(raw).trim().to_owned();
+    if url.is_empty() {
+        return Ok(None);
+    }
+    if url.chars().count() > MAX_ALERT_URL || url.chars().any(char::is_whitespace) {
+        return Err(AlertError::InvalidUrl);
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(AlertError::InvalidUrl);
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(AlertError::InvalidUrl);
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err(AlertError::InvalidUrl);
+    }
+    Ok(Some(url))
 }
 
 fn first_line(value: &str) -> String {
@@ -386,6 +421,48 @@ mod tests {
         assert!((alert.remaining_fraction(0) - 1.0).abs() < f32::EPSILON);
         assert!((alert.remaining_fraction(5_000) - 0.5).abs() < 0.001);
         assert_eq!(alert.remaining_fraction(20_000), 0.0);
+    }
+
+    #[test]
+    fn url_is_optional_and_validated() {
+        let alert = AlertRequest {
+            body: "Build done".into(),
+            url: Some("  https://ci.example.com/builds/42?ok=1  ".into()),
+            ..Default::default()
+        }
+        .into_alert(0)
+        .unwrap();
+        assert_eq!(
+            alert.url.as_deref(),
+            Some("https://ci.example.com/builds/42?ok=1")
+        );
+
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://",
+            "https://example.com/has space",
+            "example.com",
+        ] {
+            let request = AlertRequest {
+                body: "Build done".into(),
+                url: Some(url.into()),
+                ..Default::default()
+            };
+            assert_eq!(request.into_alert(0).unwrap_err(), AlertError::InvalidUrl);
+        }
+    }
+
+    #[test]
+    fn blank_url_becomes_none() {
+        let alert = AlertRequest {
+            body: "Build done".into(),
+            url: Some("   ".into()),
+            ..Default::default()
+        }
+        .into_alert(0)
+        .unwrap();
+        assert_eq!(alert.url, None);
     }
 
     #[test]

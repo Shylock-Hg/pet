@@ -103,6 +103,20 @@ no player executable is spawned. Android opens an AAudio output stream directly
 through the NDK. The feature can be disabled with `PET_SOUND=0` or `--no-sound`,
 which is useful for headless deployments without an audio server.
 
+### Alert links
+
+Alerts may carry an optional `url`. The core validates that it is an absolute
+`http://` or `https://` URL, so frontends never hand arbitrary schemes to the
+desktop or platform URL handler. `pet-render` exposes the rendered bubble
+bounds, draws the link row, and uses the same geometry for pointer hit-testing.
+
+The Wayland frontend opens links with the first available standard opener
+(`xdg-open`, `gio open`, or `sensible-browser`) and then dismisses the alert.
+Android launches the system browser through an `ACTION_VIEW` `Intent` on the
+Java main thread; the existing JNI dependency is used directly and no Kotlin or
+Java source is added. A click without a URL keeps the original dismiss-only
+behaviour.
+
 ### Persistence
 
 State is one JSON file. Writes go to a temporary sibling and are atomically
@@ -128,11 +142,13 @@ layers are ready for that next step.
 ## Testing strategy
 
 - `pet-core`: time simulation, clamping, moods, levels, action aliases, alert
-  validation/expiry/queue bounds, persistence round-trips.
+  validation/expiry/queue bounds, URL validation, persistence round-trips.
 - `pet-render`: dimensions, scale validation, transparency, deterministic
-  frames, alert changes, long-text wrapping, every species/severity.
+  frames, alert changes, link rows and hit-testing, long-text wrapping, every
+  species/severity.
 - `pet-server`: real loopback HTTP requests for health, create/list/dismiss,
-  plain text, bare JSON, interactions, auth, error paths, and alert notifiers.
+  plain text, bare JSON, form links, URL rejection, interactions, auth, error
+  paths, and alert notifiers.
 - `pet-audio`: deterministic chime synthesis, volume scaling, native playback
   bindings, and silent/disabled notifier behaviour.
 - `pet-client`: end-to-end client against an ephemeral server.

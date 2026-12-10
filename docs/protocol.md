@@ -26,6 +26,7 @@ Content-Type: application/json
   "body": "All 42 checks passed",
   "severity": "success",
   "source": "ci",
+  "url": "https://ci.example.com/builds/42",
   "ttl_seconds": 20
 }
 ```
@@ -41,6 +42,7 @@ Response: `201 Created`
     "body": "All 42 checks passed",
     "severity": "success",
     "source": "ci",
+    "url": "https://ci.example.com/builds/42",
     "created_at_ms": 1796872632093,
     "expires_at_ms": 1796872652093,
     "dismissed_at_ms": null
@@ -56,11 +58,13 @@ Response: `201 Created`
 | `body` | no | Detail text, max 1000 characters. `message` is an alias. |
 | `severity` | no | `info`, `success`, `warning`, `error`. Aliases `notice`, `warn`, `err`, `critical` are accepted. |
 | `source` | no | Short label shown in the bubble; defaults to `api`. |
+| `url` | no | Absolute `http://` or `https://` link, max 2048 characters. Clicking the bubble opens it and dismisses the alert. |
 | `ttl_seconds` | no | Display time, clamped to 1–86400; default 20. |
 
 At least one of `title`/`body`/`message` must be non-empty. Control characters
 are stripped; newlines and tabs are preserved. Long values are truncated with
-an ellipsis.
+an ellipsis. A `url` with another scheme (for example `file:` or `javascript:`)
+is rejected with `422 Unprocessable Entity`.
 
 A frontend with sound enabled also plays a short severity-specific chime when
 the alert is accepted. Sound is a local frontend setting (`PET_SOUND`,
@@ -91,7 +95,8 @@ curl -X POST http://127.0.0.1:47831/v1/alerts \
   -H 'Content-Type: application/x-www-form-urlencoded' \
   --data-urlencode 'title=Build finished' \
   --data-urlencode 'body=All checks passed' \
-  --data-urlencode 'severity=success'
+  --data-urlencode 'severity=success' \
+  --data-urlencode 'url=https://ci.example.com/builds/42'
 ```
 
 ## Reading state
@@ -179,7 +184,7 @@ The response includes the updated pet:
 | `401` | missing/invalid token |
 | `404` | unknown route or alert id |
 | `405` | method not allowed for a known path |
-| `413`/`422` | body too large / alert has no content |
+| `413`/`422` | body too large / alert has no content or an invalid URL |
 | `500` | internal error |
 
 All error responses are JSON:

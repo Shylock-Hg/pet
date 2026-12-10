@@ -16,7 +16,8 @@ show alerts sent by any local program over a tiny HTTP API.
   `z`s, dirt spots, and species-specific art (cat, fox, slime).
 - **Alerts with an interface** — `POST` JSON/plain-text/form data to the local
   API; alerts appear as a speech bubble, play a severity-specific chime, and can
-  be dismissed by clicking, `petctl`, or `DELETE`.
+  be dismissed by clicking, `petctl`, or `DELETE`. An optional `url` turns the
+  bubble into a link that opens in the browser when clicked.
 - **CLI + headless daemon** — `petctl` for scripts and terminals, and `petd` for a
   pet without a window.
 - **Android NativeActivity frontend** — the same model and renderer packaged as
@@ -59,7 +60,8 @@ In another terminal:
 ```sh
 # Send an alert
 cargo run -p petctl -- alert --title "Build finished" \
-  --body "All checks passed" --severity success --ttl 30
+  --body "All checks passed" --severity success --ttl 30 \
+  --link "https://ci.example.com/builds/42"
 
 # Or use curl directly
 curl -s http://127.0.0.1:47831/v1/alerts \
@@ -71,8 +73,10 @@ cargo run -p petctl -- interact cuddle
 ```
 
 Click the pet to cuddle, double-click to feed, click a bubble to dismiss it,
-and right-click for the action menu. The pet is a passive overlay and never
-captures keyboard input; use the *Quit pet* entry in its menu to close it.
+and right-click for the action menu. If a bubble has a URL, clicking it also
+opens the link in your default browser (using `xdg-open`, `gio open`, or
+`sensible-browser`). The pet is a passive overlay and never captures keyboard
+input; use the *Quit pet* entry in its menu to close it.
 
 ### No desktop session?
 
@@ -110,6 +114,7 @@ Aliases exist for shorter scripts: `/alert`, `/alerts`, `/state`, `/interact`.
   "body": "All 42 checks passed",
   "severity": "success",
   "source": "ci",
+  "url": "https://ci.example.com/builds/42",
   "ttl_seconds": 20
 }
 ```
@@ -117,6 +122,9 @@ Aliases exist for shorter scripts: `/alert`, `/alerts`, `/state`, `/interact`.
 - `title` and `body` are optional individually, but at least one is required.
   `message` is accepted as an alias for `body`.
 - `severity` is `info` (default), `success`, `warning`, or `error`.
+- `url` is an optional absolute `http://` or `https://` link. Clicking a bubble
+  with a URL opens it in the browser and dismisses the alert. Other schemes are
+  rejected with `422`.
 - `ttl_seconds` is clamped to 1 second–24 hours; the default is 20 seconds.
 - Plain text bodies and `application/x-www-form-urlencoded` bodies also work.
 
@@ -245,8 +253,11 @@ To deliver alerts from a host machine to the app running on a device:
 adb forward tcp:47831 tcp:47831
 curl -s http://127.0.0.1:47831/v1/alerts \
   -H 'Content-Type: application/json' \
-  -d '{"title":"Hello from adb","body":"The Android pet is alive"}'
+  -d '{"title":"Hello from adb","body":"The Android pet is alive","url":"https://example.com"}'
 ```
+
+On Android, clicking a bubble with a URL launches the default browser through
+an `ACTION_VIEW` intent.
 
 The current Android release is a full-screen immersive pet. A true
 `TYPE_APPLICATION_OVERLAY` system overlay needs a foreground service, the

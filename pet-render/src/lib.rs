@@ -210,6 +210,45 @@ impl Renderer {
         }
     }
 
+    /// The bubble rectangle for an alert in logical canvas coordinates:
+    /// `(x, y, width, height)`.  The animation slide is ignored so this can be
+    /// used for pointer hit-testing.
+    pub fn alert_bounds(&self, alert: &Alert) -> (f32, f32, f32, f32) {
+        let (title_lines, body_lines) = self.alert_lines(alert);
+        let height = alert_bubble_height(&title_lines, &body_lines, alert.url.is_some());
+        (BUBBLE_X, BUBBLE_Y, BUBBLE_W, height)
+    }
+
+    /// Whether a logical canvas coordinate falls inside the visible alert
+    /// bubble.  The bubble tail is intentionally excluded.
+    pub fn alert_hit(&self, alert: &Alert, x: f32, y: f32) -> bool {
+        let (bx, by, bw, bh) = self.alert_bounds(alert);
+        x >= bx && x < bx + bw && y >= by && y < by + bh
+    }
+
+    fn alert_lines(&self, alert: &Alert) -> (Vec<String>, Vec<String>) {
+        let title_size = 17.0;
+        let body_size = 13.5;
+        let max_text_width = BUBBLE_W - BUBBLE_PAD * 2.0 - 18.0;
+        let title_lines = wrap_text(
+            &self.bold,
+            &alert.title,
+            title_size,
+            self.scale,
+            max_text_width,
+            2,
+        );
+        let body_lines = wrap_text(
+            &self.regular,
+            &alert.body,
+            body_size,
+            self.scale,
+            BUBBLE_W - BUBBLE_PAD * 2.0,
+            5,
+        );
+        (title_lines, body_lines)
+    }
+
     /// Place a menu near its origin while keeping the whole panel on the canvas.
     pub fn menu_layout(&self, menu: &Menu<'_>) -> MenuLayout {
         let item_count = menu.items.len();
@@ -360,29 +399,13 @@ impl Renderer {
 
         let title_size = 17.0;
         let body_size = 13.5;
+        let link_size = 10.0;
         let meta_size = 9.5;
-        let max_text_width = BUBBLE_W - BUBBLE_PAD * 2.0 - 18.0;
-        let title_lines = wrap_text(
-            &self.bold,
-            &alert.title,
-            title_size,
-            self.scale,
-            max_text_width,
-            2,
-        );
-        let body_lines = wrap_text(
-            &self.regular,
-            &alert.body,
-            body_size,
-            self.scale,
-            BUBBLE_W - BUBBLE_PAD * 2.0,
-            5,
-        );
+        let (title_lines, body_lines) = self.alert_lines(alert);
         let title_height = title_lines.len() as f32 * 20.0;
         let body_height = body_lines.len() as f32 * 16.5;
-        let meta_height = 13.0;
-        let bubble_h =
-            (BUBBLE_PAD * 2.0 + title_height + 3.0 + body_height + meta_height).max(62.0);
+        let has_link = alert.url.is_some();
+        let bubble_h = alert_bubble_height(&title_lines, &body_lines, has_link);
         let bubble_y = BUBBLE_Y + slide;
         let bubble_bottom = bubble_y + bubble_h;
 
@@ -458,6 +481,44 @@ impl Renderer {
                 0.94 * alpha,
             );
             body_y += 16.5;
+        }
+
+        // A link row makes it obvious that clicking the bubble will open a URL.
+        if let Some(url) = alert.url.as_deref() {
+            let link_y = bubble_y + BUBBLE_PAD + title_height + 3.0 + body_height + 1.0;
+            let link_line = wrap_text(
+                &self.regular,
+                url,
+                link_size,
+                self.scale,
+                BUBBLE_W - BUBBLE_PAD * 2.0,
+                1,
+            );
+            if let Some(line) = link_line.first() {
+                draw_text(
+                    pixmap,
+                    &self.regular,
+                    line,
+                    body_x,
+                    link_y,
+                    link_size,
+                    self.scale,
+                    [54, 92, 168],
+                    alpha,
+                );
+                let width = text_width(&self.regular, line, link_size, self.scale);
+                if let Some(underline) =
+                    line_path(body_x, link_y + 12.0, body_x + width, link_y + 12.0)
+                {
+                    stroke_path(
+                        pixmap,
+                        &underline,
+                        color(54, 92, 168, 0.55 * alpha),
+                        1.0,
+                        transform,
+                    );
+                }
+            }
         }
 
         // Source and age metadata.
@@ -1057,6 +1118,13 @@ fn arc_path(cx: f32, cy: f32, rx: f32, ry: f32, start: f32, end: f32) -> Option<
     builder.finish()
 }
 
+fn alert_bubble_height(title_lines: &[String], body_lines: &[String], has_link: bool) -> f32 {
+    let title_height = title_lines.len() as f32 * 20.0;
+    let body_height = body_lines.len() as f32 * 16.5;
+    let link_height = if has_link { 15.0 } else { 0.0 };
+    (BUBBLE_PAD * 2.0 + title_height + 3.0 + body_height + link_height + 13.0).max(62.0)
+}
+
 fn bubble_tail(cx: f32, bottom: f32) -> Option<Path> {
     let mut builder = PathBuilder::new();
     builder.move_to(cx - 13.0, bottom - 1.0);
@@ -1386,6 +1454,53 @@ mod tests {
             now_ms: 1_000,
         });
         assert_ne!(plain.pixels, with_alert.pixels);
+    }
+
+    #[test]
+    fn alert_hit_tracks_the_bubble_and_links_add_height() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let plain = alert("Build finished", "All checks passed");
+        let linked = AlertRequest {
+            title: "Build finished".into(),
+            body: "All checks passed".into(),
+            url: Some("https://ci.example.com/builds/42".into()),
+            ..Default::default()
+        }
+        .into_alert(0)
+        .unwrap();
+
+        let (bx, by, bw, bh) = renderer.alert_bounds(&plain);
+        assert!(renderer.alert_hit(&plain, bx + 1.0, by + 1.0));
+        assert!(renderer.alert_hit(&plain, bx + bw - 1.0, by + bh - 1.0));
+        assert!(!renderer.alert_hit(&plain, bx - 1.0, by + 1.0));
+        assert!(!renderer.alert_hit(&plain, bx + 1.0, by + bh));
+        assert!(renderer.alert_bounds(&linked).3 > bh);
+    }
+
+    #[test]
+    fn alert_with_a_link_changes_the_frame() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let pet = pet();
+        let plain = vec![alert("Build finished", "All checks passed")];
+        let linked = vec![AlertRequest {
+            title: "Build finished".into(),
+            body: "All checks passed".into(),
+            url: Some("https://ci.example.com/builds/42".into()),
+            ..Default::default()
+        }
+        .into_alert(0)
+        .unwrap()];
+        let plain_frame = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &plain,
+            now_ms: 1_000,
+        });
+        let linked_frame = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &linked,
+            now_ms: 1_000,
+        });
+        assert_ne!(plain_frame.pixels, linked_frame.pixels);
     }
 
     #[test]

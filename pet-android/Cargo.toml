@@ -20,6 +20,7 @@ log = "0.4"
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
+jni = "0.22"
 ndk = "0.9"
 raw-window-handle = "0.6"
 softbuffer = { version = "0.4", default-features = false }

@@ -610,7 +610,7 @@ fn parse_alert_request(request: &HttpRequest) -> Result<AlertRequest, String> {
                 ..Default::default()
             });
         }
-        return Err("invalid alert JSON; expected title/body/severity/ttl_seconds".to_owned());
+        return Err("invalid alert JSON; expected title/body/severity/url/ttl_seconds".to_owned());
     }
 
     if content_type.contains("application/x-www-form-urlencoded") {
@@ -641,6 +641,7 @@ fn parse_alert_request(request: &HttpRequest) -> Result<AlertRequest, String> {
             body,
             severity,
             source: fields.get("source").cloned(),
+            url: fields.get("url").cloned(),
             ttl_seconds,
         });
     }
@@ -793,10 +794,11 @@ mod tests {
             handle.addr(),
             "POST",
             "/v1/alerts",
-            r#"{"title":"Build","body":"All green","severity":"success","ttl_seconds":60}"#,
+            r#"{"title":"Build","body":"All green","severity":"success","url":"https://ci.example.com/42","ttl_seconds":60}"#,
         );
         assert_eq!(status, 201, "{created}");
         assert_eq!(created["alert"]["title"], "Build");
+        assert_eq!(created["alert"]["url"], "https://ci.example.com/42");
         let id = created["alert"]["id"].as_str().unwrap().to_owned();
 
         let (status, alerts) = request(handle.addr(), "GET", "/v1/alerts", "");
@@ -826,6 +828,34 @@ mod tests {
         let (status, created) = request(handle.addr(), "POST", "/alert", "\"quoted\"");
         assert_eq!(status, 201);
         assert_eq!(created["alert"]["body"], "quoted");
+    }
+
+    #[test]
+    fn form_alerts_can_carry_a_link() {
+        let (_service, handle) = test_server();
+        let body = "title=Build&body=Done&url=https%3A%2F%2Fci.example.com%2Fbuilds%2F42";
+        let (status, created) = request_with_type(
+            handle.addr(),
+            "POST",
+            "/v1/alerts",
+            "application/x-www-form-urlencoded",
+            body,
+        );
+        assert_eq!(status, 201, "{created}");
+        assert_eq!(created["alert"]["url"], "https://ci.example.com/builds/42");
+    }
+
+    #[test]
+    fn unsafe_alert_links_are_rejected() {
+        let (_service, handle) = test_server();
+        let (status, value) = request(
+            handle.addr(),
+            "POST",
+            "/v1/alerts",
+            r#"{"title":"Build","url":"file:///etc/passwd"}"#,
+        );
+        assert_eq!(status, 422, "{value}");
+        assert_eq!(value["ok"], false);
     }
 
     #[test]

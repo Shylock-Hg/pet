@@ -40,6 +40,7 @@ use smithay_client_toolkit::{
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -643,7 +644,6 @@ impl PointerHandler for App {
                     if button != BTN_LEFT {
                         continue;
                     }
-                    let (_, y) = self.pointer_position;
                     if let Some(open) = self.menu {
                         if let Some(index) = self.menu_hit(open) {
                             self.choose_menu(index);
@@ -654,7 +654,15 @@ impl PointerHandler for App {
                         continue;
                     }
                     let state = self.service.snapshot(now);
-                    if !state.alerts.is_empty() && y < 250.0 * f64::from(self.renderer.scale()) {
+                    let (x, y) = self.logical_position();
+                    let alert_hit = state
+                        .alerts
+                        .first()
+                        .is_some_and(|alert| self.renderer.alert_hit(alert, x, y));
+                    if alert_hit {
+                        if let Some(url) = state.alerts[0].url.as_deref() {
+                            open_url(url);
+                        }
                         self.service.dismiss_oldest(now);
                     } else if now.saturating_sub(self.last_tap_ms) < 380 {
                         self.service.interact(Action::Feed, now);
@@ -685,6 +693,31 @@ impl ProvidesRegistryState for App {
     }
 
     registry_handlers![OutputState, SeatState];
+}
+
+/// Open an http(s) link using the first available desktop opener.
+fn open_url(url: &str) {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        eprintln!("pet-desktop: refusing to open non-http URL");
+        return;
+    }
+
+    let openers: [(&str, &[&str]); 3] = [
+        ("xdg-open", &[]),
+        ("gio", &["open"]),
+        ("sensible-browser", &[]),
+    ];
+    let mut last_error = None;
+    for (program, args) in openers {
+        match Command::new(program).args(args).arg(url).spawn() {
+            Ok(_) => return,
+            Err(error) => last_error = Some(format!("{program}: {error}")),
+        }
+    }
+    eprintln!(
+        "pet-desktop: could not open {url} ({}); install xdg-utils or gio",
+        last_error.unwrap_or_else(|| "no opener available".to_owned())
+    );
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -745,7 +778,8 @@ fn print_help() {
            -h, --help            show this help\n\
          \n\
          Click the pet to cuddle, double-click to feed, click a bubble to dismiss\n\
-         it, and right-click for the full action menu. The pet never captures\n\
+         it, and right-click for the full action menu. A bubble with a URL opens\n\
+         it in your browser when clicked. The pet never captures\n\
          keyboard input; use the 'Quit pet' menu entry to close it.\n"
     );
 }

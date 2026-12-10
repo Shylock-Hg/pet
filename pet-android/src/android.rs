@@ -14,6 +14,48 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+jni::bind_java_type! {
+    Uri => "android.net.Uri",
+    methods {
+        static fn parse(uri_string: JString) -> Uri,
+    },
+}
+
+jni::bind_java_type! {
+    Intent => "android.content.Intent",
+    type_map = {
+        Uri => "android.net.Uri",
+    },
+    fields {
+        static action_view {
+            sig = JString,
+            name = "ACTION_VIEW",
+            get = action_view,
+        },
+    },
+    constructors {
+        fn new(action: JString, uri: Uri),
+    },
+}
+
+jni::bind_java_type! {
+    JavaContext => "android.content.Context",
+}
+
+jni::bind_java_type! {
+    Activity => "android.app.Activity",
+    type_map = {
+        JavaContext => "android.content.Context",
+        Intent => "android.content.Intent",
+    },
+    is_instance_of = {
+        context: JavaContext,
+    },
+    methods {
+        fn start_activity(intent: Intent),
+    },
+}
+
 /// `softbuffer` only needs the display handle on desktop; the Android backend
 /// ignores it after dispatch, so a zero-sized token is sufficient.
 #[derive(Debug)]
@@ -36,6 +78,30 @@ struct RenderSurface {
     height: u32,
     origin_x: i32,
     origin_y: i32,
+}
+
+fn open_url(app: &AndroidApp, url: &str) {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        log::warn!("refusing to open non-http alert URL");
+        return;
+    }
+    let main_thread_app = app.clone();
+    let url = url.to_owned();
+    app.run_on_java_main_thread(Box::new(move || {
+        let jvm = unsafe { jni::JavaVM::from_raw(main_thread_app.vm_as_ptr() as _) };
+        if let Err(error) = jvm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let raw_activity = main_thread_app.activity_as_ptr() as jni::sys::jobject;
+            let activity =
+                unsafe { env.as_cast_raw::<jni::refs::Global<Activity>>(&raw_activity)? };
+            let url_string = jni::objects::JString::from_str(env, &url)?;
+            let uri = Uri::parse(env, &url_string)?;
+            let action = Intent::action_view(env)?;
+            let intent = Intent::new(env, &action, &uri)?;
+            activity.start_activity(env, &intent)
+        }) {
+            log::error!("could not open alert link: {error:?}");
+        }
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -86,7 +152,7 @@ fn android_main(app: AndroidApp) {
     let mut last_tap = 0u64;
 
     while !destroyed {
-        let _ = app.poll_events(Some(Duration::from_millis(16)), |event| match event {
+        app.poll_events(Some(Duration::from_millis(16)), |event| match event {
             PollEvent::Main(MainEvent::InitWindow { .. })
             | PollEvent::Main(MainEvent::WindowResized { .. }) => {
                 if let Some(window) = app.native_window() {
@@ -122,6 +188,7 @@ fn android_main(app: AndroidApp) {
 
         if input_available {
             input_available = false;
+            let app_for_links = app.clone();
             if let Ok(mut iter) = app.input_events_iter() {
                 loop {
                     let read = iter.next(|event| {
@@ -134,18 +201,21 @@ fn android_main(app: AndroidApp) {
                         let pointer = motion.pointer_at_index(motion.pointer_index());
                         let now = unix_millis();
                         let state = service.snapshot(now);
-                        let _x = pointer.x();
+                        let alert = state.alerts.first();
+                        let x = pointer.x();
                         let y = pointer.y();
-                        let in_bubble = !state.alerts.is_empty()
-                            && display
-                                .as_ref()
-                                .map(|d| {
-                                    let top = d.origin_y.max(0) as f32;
-                                    let bubble_bottom = top + 250.0 * d.renderer.scale();
-                                    y >= top && y <= bubble_bottom
-                                })
-                                .unwrap_or(false);
+                        let in_bubble = alert.is_some_and(|alert| {
+                            display.as_ref().is_some_and(|display| {
+                                let scale = display.renderer.scale();
+                                let lx = (x - display.origin_x as f32) / scale;
+                                let ly = (y - display.origin_y as f32) / scale;
+                                display.renderer.alert_hit(alert, lx, ly)
+                            })
+                        });
                         if in_bubble {
+                            if let Some(url) = alert.and_then(|alert| alert.url.as_deref()) {
+                                open_url(&app_for_links, url);
+                            }
                             service.dismiss_oldest(now);
                         } else if now.saturating_sub(last_tap) < 380 {
                             service.interact(Action::Feed, now);
@@ -262,7 +332,7 @@ fn make_background(width: u32, height: u32) -> Vec<u32> {
         let g = (27.0 + 17.0 * t) as u32;
         let b = (44.0 + 26.0 * t) as u32;
         let color = 0xff00_0000 | (r << 16) | (g << 8) | b;
-        pixels.extend(std::iter::repeat(color).take(width as usize));
+        pixels.extend(std::iter::repeat_n(color, width as usize));
     }
     pixels
 }
