@@ -140,6 +140,67 @@ Environment variables are shared by the desktop app and daemon:
 
 Run `pet-desktop --help`, `petd --help`, or `petctl --help` for flags.
 
+## Run as a systemd user service
+
+The [`contrib/`](contrib/) directory contains user-level units for both
+long-running frontends. They run as your account and need no root access.
+
+| Unit | Starts | Use it for |
+| --- | --- | --- |
+| `contrib/petd.user.service` | `petd` | An always-on, headless alert daemon |
+| `contrib/pet-desktop.user.service` | `pet-desktop` | The floating pet inside a graphical session |
+
+Build and install the daemon (the default):
+
+```sh
+cargo build --release -p petd -p petctl
+./contrib/install-user.sh
+systemctl --user status petd
+journalctl --user -u petd -f
+```
+
+For the graphical pet instead:
+
+```sh
+cargo build --release -p pet-desktop -p petctl
+./contrib/install-user.sh desktop
+```
+
+The installer copies the selected binary and `petctl` to `~/.local/bin`, installs
+the unit under `~/.config/systemd/user`, and creates a commented
+`~/.config/pet/pet.env` from [`contrib/pet.env.example`](contrib/pet.env.example).
+It enables and starts the unit; when no display is available, a desktop install
+is only enabled so the next graphical login can start it.
+
+To install the unit manually:
+
+```sh
+install -Dm755 target/release/petd ~/.local/bin/petd
+install -Dm644 contrib/petd.user.service ~/.config/systemd/user/petd.service
+systemctl --user daemon-reload
+systemctl --user enable --now petd
+```
+
+The daemon unit is wanted by `default.target`. To keep it running after you log
+out, enable lingering:
+
+```sh
+loginctl enable-linger "$USER"
+```
+
+The desktop unit starts with `graphical-session.target`. If your compositor does
+not import the Wayland variables into the user manager, do that yourself once
+per login:
+
+```sh
+systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+systemctl --user restart pet-desktop
+```
+
+Both units share the default loopback port and state file. Enable only one of
+them, or give them separate `PET_LISTEN` and `PET_STATE_FILE` values in
+`~/.config/pet/pet.env` before running both.
+
 ## Android
 
 The Android frontend is a pure-Rust `NativeActivity` that uses the same

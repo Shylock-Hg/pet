@@ -1,0 +1,35 @@
+[Unit]
+Description=pet — floating desktop companion
+Documentation=https://forgejo.shylockhg.me/shylock/pet
+# Start after the graphical session so WAYLAND_DISPLAY and XDG_RUNTIME_DIR are
+# available. If your compositor does not import them into the user manager,
+# run `systemctl --user import-environment WAYLAND_DISPLAY` once per login.
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# contrib/install-user.sh installs the binary here. If you use a different
+# prefix, adjust ExecStart or add a drop-in with
+# `systemctl --user edit pet-desktop`.
+ExecStart=%h/.local/bin/pet-desktop
+# The same optional overrides are shared with petd. See contrib/pet.env.example.
+EnvironmentFile=-%h/.config/pet/pet.env
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+
+# The pet runs as the invoking user with no elevated privileges.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

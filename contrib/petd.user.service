@@ -1,0 +1,36 @@
+[Unit]
+Description=pet — headless alert daemon
+Documentation=https://forgejo.shylockhg.me/shylock/pet
+# The daemon only needs loopback networking and its state file, so it does not
+# depend on a graphical session and can be enabled under default.target.
+After=network.target
+
+[Service]
+Type=simple
+# contrib/install-user.sh installs the binary here. If you use a different
+# prefix, adjust ExecStart or add a drop-in with `systemctl --user edit petd`.
+ExecStart=%h/.local/bin/petd
+# Optional overrides: PET_NAME, PET_SPECIES, PET_LISTEN, PET_STATE_FILE,
+# PET_API_TOKEN, PET_CORS. The file may be absent.
+EnvironmentFile=-%h/.config/pet/pet.env
+Restart=on-failure
+RestartSec=5s
+# petd handles SIGINT, SIGTERM and SIGHUP and saves its state on shutdown, so
+# leave enough time for the final write.
+TimeoutStopSec=10s
+
+# The service runs entirely as the invoking user. These are extra containment
+# measures; state stays under ~/.local/state/pet/.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=default.target
