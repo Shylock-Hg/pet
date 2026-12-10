@@ -1,6 +1,7 @@
 use android_activity::input::{InputEvent, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use ndk::native_window::NativeWindow;
+use pet_audio::{Notifier, SoundConfig};
 use pet_core::{load_pet, save_pet, unix_millis, Action, Pet};
 use pet_render::{Frame, Renderer, Scene, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use pet_server::{spawn, ServerHandle, ServerOptions, Service};
@@ -54,7 +55,9 @@ fn android_main(app: AndroidApp) {
         .and_then(|path| load_pet(path).ok().flatten())
         .unwrap_or_else(|| Pet::new("Mochi", now));
     pet.tick(now);
-    let service = Arc::new(Service::new(pet));
+    let notifier = Notifier::new(SoundConfig::from_env());
+    let service =
+        Arc::new(Service::new(pet).with_notifier(move |alert| notifier.ring(alert.severity)));
 
     // `adb forward tcp:47831 tcp:47831` lets a host script reach the app's
     // loopback server, and other apps on the device can use the same API.

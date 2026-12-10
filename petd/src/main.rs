@@ -1,3 +1,4 @@
+use pet_audio::{Notifier, SoundConfig};
 use pet_core::{
     default_state_path, load_pet, save_pet, unix_millis, Pet, Species, DEFAULT_LISTEN_ADDR,
     DEFAULT_PET_NAME,
@@ -18,6 +19,7 @@ struct Options {
     persist: bool,
     token: Option<String>,
     cors: bool,
+    sound: bool,
 }
 
 fn main() {
@@ -49,7 +51,11 @@ fn run() -> Result<(), String> {
         }
     };
 
-    let service = Arc::new(Service::new(pet));
+    let mut sound_config = SoundConfig::from_env();
+    sound_config.enabled &= options.sound;
+    let notifier = Notifier::new(sound_config);
+    let service =
+        Arc::new(Service::new(pet).with_notifier(move |alert| notifier.ring(alert.severity)));
     let handle = spawn(
         Arc::clone(&service),
         &options.listen,
@@ -114,6 +120,7 @@ fn parse_args() -> Result<Options, String> {
             .ok()
             .filter(|s| !s.is_empty()),
         cors: std::env::var("PET_CORS").map(|v| v != "0").unwrap_or(true),
+        sound: true,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -131,6 +138,7 @@ fn parse_args() -> Result<Options, String> {
             "--no-state" => options.persist = false,
             "--token" => options.token = args.next().filter(|s| !s.is_empty()),
             "--no-cors" => options.cors = false,
+            "--no-sound" => options.sound = false,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -155,6 +163,7 @@ fn print_help() {
                --no-state        do not persist state\n\
                --token TOKEN     require a bearer token for API calls\n\
                --no-cors         disable CORS response headers\n\
+               --no-sound        do not play a chime for new alerts\n\
            -h, --help            show this help\n"
     );
 }

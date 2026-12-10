@@ -1,5 +1,6 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
+use pet_audio::{Notifier, SoundConfig};
 use pet_core::{
     default_state_path, load_pet, save_pet, unix_millis, Action, Pet, Species, DEFAULT_LISTEN_ADDR,
     DEFAULT_PET_NAME,
@@ -79,6 +80,7 @@ struct Options {
     scale: f32,
     layer_shell: bool,
     no_http: bool,
+    sound: bool,
 }
 
 impl Default for Options {
@@ -102,6 +104,7 @@ impl Default for Options {
                 .unwrap_or(1.0),
             layer_shell: true,
             no_http: false,
+            sound: true,
         }
     }
 }
@@ -153,7 +156,11 @@ fn run() -> Result<(), String> {
         Pet::new(options.name.clone(), now).with_species(options.species)
     };
 
-    let service = Arc::new(Service::new(pet));
+    let mut sound_config = SoundConfig::from_env();
+    sound_config.enabled &= options.sound;
+    let notifier = Notifier::new(sound_config);
+    let service =
+        Arc::new(Service::new(pet).with_notifier(move |alert| notifier.ring(alert.severity)));
     let server = if options.no_http {
         None
     } else {
@@ -700,6 +707,7 @@ fn parse_args() -> Result<Options, String> {
             "--no-cors" => options.cors = false,
             "--no-http" => options.no_http = true,
             "--no-layer-shell" => options.layer_shell = false,
+            "--no-sound" => options.sound = false,
             "--scale" => {
                 let value = args.next().ok_or("--scale needs a number")?;
                 options.scale = value
@@ -733,6 +741,7 @@ fn print_help() {
                --no-cors         disable CORS response headers\n\
                --no-http         do not start the alert API\n\
                --no-layer-shell  use a normal undecorated window\n\
+               --no-sound        do not play a chime for new alerts\n\
            -h, --help            show this help\n\
          \n\
          Click the pet to cuddle, double-click to feed, click a bubble to dismiss\n\

@@ -90,6 +90,19 @@ without installing a client library.
 `petctl` and tests. It supports content-length and chunked responses so it can
 also talk to a small proxy if needed.
 
+### Alert sounds
+
+`pet-audio` synthesises a short mono PCM chime in Rust; no sound assets need to
+be installed. `Service::with_notifier` invokes a callback after a validated alert
+is queued, and each frontend hands that alert to `Notifier::ring`. The notifier
+throttles bursts and plays on a background thread, so neither the Wayland event
+loop nor the HTTP request thread waits for audio.
+
+Linux playback uses the `alsa` crate to write PCM to the system ALSA library;
+no player executable is spawned. Android opens an AAudio output stream directly
+through the NDK. The feature can be disabled with `PET_SOUND=0` or `--no-sound`,
+which is useful for headless deployments without an audio server.
+
 ### Persistence
 
 State is one JSON file. Writes go to a temporary sibling and are atomically
@@ -119,7 +132,9 @@ layers are ready for that next step.
 - `pet-render`: dimensions, scale validation, transparency, deterministic
   frames, alert changes, long-text wrapping, every species/severity.
 - `pet-server`: real loopback HTTP requests for health, create/list/dismiss,
-  plain text, bare JSON, interactions, auth, and error paths.
+  plain text, bare JSON, interactions, auth, error paths, and alert notifiers.
+- `pet-audio`: deterministic chime synthesis, volume scaling, native playback
+  bindings, and silent/disabled notifier behaviour.
 - `pet-client`: end-to-end client against an ephemeral server.
 - Manual/smoke: desktop app under Xvfb, Android `cargo check` for the target,
   and `petd` + `petctl` end-to-end including persistence on Ctrl-C.

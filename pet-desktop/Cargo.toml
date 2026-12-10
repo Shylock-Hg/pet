@@ -14,6 +14,7 @@ layer-shell = []
 [dependencies]
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
 wayland-client = "0.31"
+pet-audio.workspace = true
 pet-core.workspace = true
 pet-render.workspace = true
 pet-server.workspace = true

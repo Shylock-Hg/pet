@@ -22,11 +22,28 @@ use std::time::Duration;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Optional callback invoked after a new alert has been queued.
+///
+/// The callback runs on the HTTP request thread, so frontends should hand off
+/// slow work (such as playing a sound) to a background thread.
+pub type AlertNotifier = Arc<dyn Fn(&Alert) + Send + Sync + 'static>;
+
 /// Shared state used by every frontend and the HTTP thread.
-#[derive(Debug)]
 pub struct Service {
     inner: Mutex<Inner>,
     started_at_ms: u64,
+    notifier: Option<AlertNotifier>,
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Service")
+            .field("inner", &self.inner)
+            .field("started_at_ms", &self.started_at_ms)
+            .field("notifier", &self.notifier.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -60,7 +77,16 @@ impl Service {
                 alerts: AlertCenter::new(),
             }),
             started_at_ms: unix_millis(),
+            notifier: None,
         }
+    }
+
+    /// Install a callback that is invoked whenever an alert is successfully
+    /// queued.  Frontends use this to play an alert sound; tests can leave it
+    /// unset so they stay silent.
+    pub fn with_notifier(mut self, notifier: impl Fn(&Alert) + Send + Sync + 'static) -> Self {
+        self.notifier = Some(Arc::new(notifier));
+        self
     }
 
     pub fn default_pet() -> Self {
@@ -96,9 +122,15 @@ impl Service {
     }
 
     pub fn push_alert(&self, request: AlertRequest, now_ms: u64) -> Result<Alert, AlertError> {
-        let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-        inner.pet.tick(now_ms);
-        inner.alerts.push(request, now_ms)
+        let alert = {
+            let mut inner = self.inner.lock().expect("pet state mutex poisoned");
+            inner.pet.tick(now_ms);
+            inner.alerts.push(request, now_ms)?
+        };
+        if let Some(notifier) = &self.notifier {
+            notifier(&alert);
+        }
+        Ok(alert)
     }
 
     pub fn dismiss_alert(&self, id: &str, now_ms: u64) -> bool {
@@ -734,6 +766,20 @@ mod tests {
             .unwrap();
         let payload = response.split("\r\n\r\n").nth(1).unwrap_or("{}");
         (status, serde_json::from_str(payload).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn notifier_runs_for_new_alerts() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let callback_seen = Arc::clone(&seen);
+        let service = Arc::new(
+            Service::new(Pet::new("Test", unix_millis()))
+                .with_notifier(move |alert| callback_seen.lock().unwrap().push(alert.id.clone())),
+        );
+        let alert = service
+            .push_alert(AlertRequest::info("Build", "done"), unix_millis())
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![alert.id]);
     }
 
     #[test]

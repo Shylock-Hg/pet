@@ -11,6 +11,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+pet-audio.workspace = true
 pet-core.workspace = true
 pet-render.workspace = true
 pet-server.workspace = true

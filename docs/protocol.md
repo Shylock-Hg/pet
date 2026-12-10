@@ -62,6 +62,10 @@ At least one of `title`/`body`/`message` must be non-empty. Control characters
 are stripped; newlines and tabs are preserved. Long values are truncated with
 an ellipsis.
 
+A frontend with sound enabled also plays a short severity-specific chime when
+the alert is accepted. Sound is a local frontend setting (`PET_SOUND`,
+`PET_SOUND_VOLUME`, or `--no-sound`) and does not change the HTTP response.
+
 ### Other accepted bodies
 
 Plain text (title becomes the first line):

@@ -15,8 +15,8 @@ show alerts sent by any local program over a tiny HTTP API.
   passive time-based simulation, idle bobbing, blinking, tail wagging, sleeping
   `z`s, dirt spots, and species-specific art (cat, fox, slime).
 - **Alerts with an interface** — `POST` JSON/plain-text/form data to the local
-  API; alerts appear as a speech bubble and can be dismissed by clicking,
-  `petctl`, or `DELETE`.
+  API; alerts appear as a speech bubble, play a severity-specific chime, and can
+  be dismissed by clicking, `petctl`, or `DELETE`.
 - **CLI + headless daemon** — `petctl` for scripts and terminals, and `petd` for a
   pet without a window.
 - **Android NativeActivity frontend** — the same model and renderer packaged as
@@ -28,7 +28,10 @@ The Linux desktop frontend is a native Wayland client built with
 `smithay-client-toolkit` and `wayland-client`; it renders into a `wl_shm` buffer.
 No GTK, Qt, or other C GUI toolkit is required. All pet state, behaviour, alert
 handling, and pixel rendering live in Rust crates in this workspace. The Android
-app has no Kotlin/Java code.
+app has no Kotlin/Java code. The Linux audio backend uses the `alsa` crate, so
+ALSA development headers are needed at build time (for example
+`libasound2-dev` on Debian/Ubuntu); no external player executable is used at
+runtime.
 
 ## Quick start (Linux)
 
@@ -124,6 +127,22 @@ only listens on loopback by default, but CORS is enabled for convenience; use
 
 See [docs/protocol.md](docs/protocol.md) for full examples and response codes.
 
+## Alert sounds
+
+New alerts ring a short synthesised chime. The notes differ by severity: a
+two-note chime for `info`, an ascending triad for `success`, a double beep for
+`warning`, and a descending three-note phrase for `error`. Sounds are rendered
+in-process as 16-bit PCM and played on a background thread, so a busy or missing
+audio server never blocks the UI or the HTTP response.
+
+Linux playback uses the `alsa` crate to write PCM to the system ALSA library; no
+`paplay`, `aplay`, or other external player program is spawned. Android uses
+AAudio through the NDK. Both paths work without bundled sound files or Java
+code.
+
+Disable alert sounds with `--no-sound` or `PET_SOUND=0`. `PET_SOUND_VOLUME`
+accepts `0.0`–`1.0` (default `0.55`).
+
 ## Configuration
 
 Environment variables are shared by the desktop app and daemon:
@@ -137,6 +156,8 @@ Environment variables are shared by the desktop app and daemon:
 | `PET_STATE_FILE` | XDG state path | persistent JSON file |
 | `PET_API_TOKEN` | unset | optional bearer token |
 | `PET_CORS` | `1` | set `0` to omit CORS headers |
+| `PET_SOUND` | `1` | set `0` to disable alert chimes |
+| `PET_SOUND_VOLUME` | `0.55` | chime volume, `0.0`–`1.0` |
 | `PET_URL` | `http://127.0.0.1:47831` | `petctl` target |
 | `PET_NO_STATE` | unset | set `1` to disable persistence in `petd` |
 
@@ -238,6 +259,7 @@ The Wayland desktop app is the fully floating target today.
 | Crate | Responsibility |
 | --- | --- |
 | `pet-core` | pet model, moods, actions, alert queue, persistence |
+| `pet-audio` | alert chime synthesis + native ALSA/AAudio playback |
 | `pet-render` | deterministic tiny-skia sprite/alert renderer |
 | `pet-server` | shared service + dependency-free HTTP API |
 | `pet-client` | small HTTP client used by `petctl` |

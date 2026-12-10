@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "pet-core",
+    "pet-audio",
     "pet-render",
     "pet-server",
     "pet-client",
@@ -19,6 +20,7 @@ license = "MIT"
 repository = "https://forgejo.shylockhg.me/shylock/pet"
 
 [workspace.dependencies]
+alsa = "0.12"
 anyhow = "1"
 ctrlc = { version = "3", features = ["termination"] }
 fontdue = "0.9"
@@ -29,6 +31,7 @@ tiny-skia = "0.12"
 uuid = { version = "1", features = ["v4"] }
 
 pet-core = { path = "pet-core" }
+pet-audio = { path = "pet-audio" }
 pet-render = { path = "pet-render" }
 pet-server = { path = "pet-server" }
 pet-client = { path = "pet-client" }

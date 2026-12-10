@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 ctrlc.workspace = true
+pet-audio.workspace = true
 pet-core.workspace = true
 pet-server.workspace = true
 serde_json.workspace = true
