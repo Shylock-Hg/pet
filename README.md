@@ -294,8 +294,14 @@ package registry, not from git. To regenerate or republish the packs:
 
 ```sh
 python3 scripts/import_gpt_animations.py
-FORGE_TOKEN=... python3 scripts/upload_gpt_animations.py
+FORGE_TOKEN=... FORGEJO_LINK_REPO=shylock/pet \
+  python3 scripts/upload_gpt_animations.py
 ```
+
+Linking the package to `shylock/pet` is what makes it appear on the repository
+packages page; an uploaded package that is not linked only appears on the
+owner's package page. The linked repository must belong to the package owner
+(`FORGEJO_PACKAGE_OWNER`, `shylock` by default).
 
 The animation assets are licensed under CC BY-NC-SA 4.0, separately from the
 MIT-licensed code. See

@@ -4,7 +4,8 @@
 The packs are build artefacts and intentionally not committed to git.  Upload
 them once (or after regenerating them) with:
 
-    FORGE_TOKEN=... python3 scripts/upload_gpt_animations.py
+    FORGE_TOKEN=... FORGEJO_LINK_REPO=shylock/pet \
+        python3 scripts/upload_gpt_animations.py
 
 Environment:
     FORGEJO_URL             server URL (default: https://forgejo.shylockhg.me)
@@ -13,6 +14,11 @@ Environment:
     FORGEJO_PACKAGE_OWNER   package owner (default: shylock)
     FORGEJO_PACKAGE_NAME    package name (default: pet-gpt-animations)
     FORGEJO_PACKAGE_VERSION package version (default: gpt-1)
+    FORGEJO_LINK_REPO       optional owner/repo to link the package to, e.g.
+                            shylock/pet; the repository owner must match
+                            FORGEJO_PACKAGE_OWNER. Without a link it only
+                            appears on the owner's package page, not the
+                            repository's page
 """
 
 from __future__ import annotations
@@ -28,6 +34,33 @@ from pathlib import Path
 
 DEFAULT_DIR = Path("pet-render/assets/gpt")
 FJ_KEYS = Path.home() / ".local/share/forgejo-cli/keys.json"
+
+
+def parse_link_repo(link_repo: str, owner: str) -> str:
+    """Return the repository name to link, validating the owner prefix."""
+    value = link_repo.strip()
+    parts = value.split("/")
+    if len(parts) == 1:
+        repo_owner, repo_name = owner, parts[0]
+    elif len(parts) == 2:
+        repo_owner, repo_name = parts
+    else:
+        raise SystemExit(
+            f"invalid FORGEJO_LINK_REPO {link_repo!r}: expected 'owner/repo' "
+            "or 'repo'"
+        )
+    if not repo_owner or not repo_name:
+        raise SystemExit(
+            f"invalid FORGEJO_LINK_REPO {link_repo!r}: expected 'owner/repo' "
+            "or 'repo'"
+        )
+    if repo_owner != owner:
+        raise SystemExit(
+            f"invalid FORGEJO_LINK_REPO {link_repo!r}: repository owner "
+            f"{repo_owner!r} does not match package owner {owner!r}; the "
+            "linked repository must belong to the package owner"
+        )
+    return repo_name
 
 
 def find_token(server: str) -> str | None:
@@ -49,6 +82,8 @@ def main() -> None:
     owner = os.environ.get("FORGEJO_PACKAGE_OWNER", "shylock")
     package = os.environ.get("FORGEJO_PACKAGE_NAME", "pet-gpt-animations")
     version = os.environ.get("FORGEJO_PACKAGE_VERSION", "gpt-1")
+    link_repo = os.environ.get("FORGEJO_LINK_REPO")
+    link_repo_name = parse_link_repo(link_repo, owner) if link_repo else None
     if not token:
         raise SystemExit(
             "FORGE_TOKEN/GITEA_TOKEN is not set and no fj token was found in "
@@ -90,6 +125,28 @@ def main() -> None:
             raise SystemExit(f"upload failed for {path.name}: HTTP {error.code} {body}") from error
 
     print(f"uploaded {len(files)} files to {owner}/{package}/{version}")
+
+    if link_repo:
+        url = (
+            f"{server}/api/v1/packages/{urllib.parse.quote(owner)}/generic/"
+            f"{urllib.parse.quote(package)}/-/link/"
+            f"{urllib.parse.quote(link_repo_name or '')}"
+        )
+        request = urllib.request.Request(
+            url,
+            data=b"",
+            method="POST",
+            headers={"Authorization": f"Basic {auth}"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                print(f"{response.status} linked to {link_repo}")
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", "replace").strip()
+            raise SystemExit(
+                f"package upload succeeded but linking to {link_repo} failed: "
+                f"HTTP {error.code} {body}"
+            ) from error
 
 
 if __name__ == "__main__":

@@ -23,5 +23,6 @@ python3 scripts/import_gpt_animations.py
 To publish regenerated packs:
 
 ```sh
-FORGE_TOKEN=... python3 scripts/upload_gpt_animations.py
+FORGE_TOKEN=... FORGEJO_LINK_REPO=shylock/pet \
+  python3 scripts/upload_gpt_animations.py
 ```
