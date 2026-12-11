@@ -7,3 +7,7 @@
 *.iml
 *.swp
 .DS_Store
+# Animation packs are published to the Forgejo package registry instead.
+/pet-render/assets/gpt/*.petpack
+/pet-render/assets/gpt/*.download
+/pet-render/assets/gpt/*.gif

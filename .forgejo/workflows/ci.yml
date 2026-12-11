@@ -18,6 +18,10 @@ jobs:
           test -f docs/protocol.md
           test -f docs/architecture.md
           test -f docs/screenshot.png
+          test -f pet-render/assets/gpt/NOTICE.md
+          test -f scripts/import_gpt_animations.py
+          test -f scripts/upload_gpt_animations.py
+          test ! -e pet-render/assets/gpt/idle.petpack
           test -f contrib/petd.user.service
           test -f contrib/pet-desktop.user.service
           test -f contrib/install-user.sh

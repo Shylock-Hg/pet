@@ -4,7 +4,7 @@ A small desktop virtual pet written in Rust. It lives on a Wayland desktop in
 a transparent, always-on-top `wlr-layer-shell` surface, reacts to clicks, and can
 show alerts sent by any local program over a tiny HTTP API.
 
-![The pet showing a build-finished alert](docs/screenshot.png)
+![The pet showing a build-finished alert](https://forgejo.shylockhg.me/api/packages/shylock-bot/generic/pet-gpt-animations/gpt-1/preview.gif)
 
 ## What works today
 
@@ -12,9 +12,10 @@ show alerts sent by any local program over a tiny HTTP API.
   to the bottom-right corner, with a graceful undecorated-window fallback on
   compositors without layer-shell support.
 - **A real little pet** — mood, hunger, energy, happiness, cleanliness, levels,
-  passive time-based simulation, idle bobbing, blinking, tail wagging, sleeping
-  `z`s, dirt spots, and species-specific art (cat, fox, slime). Drag it with the
-  left mouse button to move it anywhere on the screen.
+  and passive time-based simulation. The bundled GPT animation pack gives it an
+  idle loop, sleeping, feeding, playing, cuddling, dancing, cleaning, waking,
+  grumpy, and alert-reaction animations. Drag it with the left mouse button to
+  move it anywhere on the screen.
 - **Alerts with an interface** — `POST` JSON/plain-text/form data to the local
   API; alerts appear as a speech bubble, play a severity-specific chime, and can
   be dismissed by clicking, `petctl`, or `DELETE`. An optional `url` turns the
@@ -39,7 +40,10 @@ runtime.
 
 Prerequisites: Rust 1.93+ and a Wayland compositor that supports
 `wlr-layer-shell` (Sway, Hyprland, Wayfire, KDE Plasma, …). No GTK or other
-toolkit development packages are needed.
+toolkit development packages are needed. On the first build, `pet-render`'s
+build script downloads the animation packs from the Forgejo generic package
+registry; an offline build can use a local copy via `PET_ANIMATIONS_DIR` (see
+[Animation assets](#animation-assets)).
 
 ```sh
 cargo build --release -p pet-desktop
@@ -161,7 +165,7 @@ Environment variables are shared by the desktop app and daemon:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PET_NAME` | `Mochi` | pet name |
-| `PET_SPECIES` | `cat` | `cat`, `fox`, or `slime` |
+| `PET_SPECIES` | `cat` | legacy `cat`, `fox`, or `slime` state value; the imported animation pack supplies the artwork |
 | `PET_LISTEN` | `127.0.0.1:47831` | alert HTTP address |
 | `PET_SCALE` | `1.0` | desktop render scale (`0.5`–`4.0`) |
 | `PET_STATE_FILE` | XDG state path | persistent JSON file |
@@ -268,13 +272,43 @@ The current Android release is a full-screen immersive pet. A true
 and API are prepared for that follow-up, but it is not claimed as complete yet.
 The Wayland desktop app is the fully floating target today.
 
+## Animation assets
+
+The character animation comes from
+[`hunmer/aboutme-pets`'s GPT pack](https://github.com/hunmer/aboutme-pets/tree/main/pets/gpt).
+It is converted into small random-access frame packs by
+`scripts/import_gpt_animations.py`. The packs are build artefacts, not source
+files, so they are **not committed to git**. They are published to the Forgejo
+generic package registry:
+
+```text
+https://forgejo.shylockhg.me/api/packages/shylock/generic/pet-gpt-animations/gpt-1
+```
+
+`pet-render/build.rs` copies the packs from `PET_ANIMATIONS_DIR` when set, then
+falls back to the package registry download (the repository-owner package
+first, then a temporary bot mirror while the owner upload is pending). If
+neither is available, the app still builds and uses the original procedural
+artwork as a fallback. The animated preview above is also served from the
+package registry, not from git. To regenerate or republish the packs:
+
+```sh
+python3 scripts/import_gpt_animations.py
+FORGE_TOKEN=... python3 scripts/upload_gpt_animations.py
+```
+
+The animation assets are licensed under CC BY-NC-SA 4.0, separately from the
+MIT-licensed code. See
+[`pet-render/assets/gpt/NOTICE.md`](pet-render/assets/gpt/NOTICE.md) and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
 ## Workspace
 
 | Crate | Responsibility |
 | --- | --- |
 | `pet-core` | pet model, moods, actions, alert queue, persistence |
 | `pet-audio` | alert chime synthesis + native ALSA/AAudio playback |
-| `pet-render` | deterministic tiny-skia sprite/alert renderer |
+| `pet-render` | deterministic tiny-skia animation/alert renderer |
 | `pet-server` | shared service + dependency-free HTTP API |
 | `pet-client` | small HTTP client used by `petctl` |
 | `pet-desktop` | native Wayland layer-shell frontend |
@@ -291,6 +325,14 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets
 cargo test --workspace
 cargo run -p pet-render --example snapshot -- docs/screenshot.png
+```
+
+To work offline or after changing the imported animation set, prepare the packs
+once and point the build at them:
+
+```sh
+python3 scripts/import_gpt_animations.py
+PET_ANIMATIONS_DIR="$PWD/pet-render/assets/gpt" cargo test --workspace
 ```
 
 The repository CI check validates the layout and whitespace only; the
@@ -312,5 +354,8 @@ cargo check -p pet-android --target aarch64-linux-android
 
 ## License
 
-MIT. The bundled Roboto font is licensed under Apache-2.0; see
-`pet-render/assets/Roboto-LICENSE.txt`.
+The code is MIT. The bundled Roboto font is licensed under Apache-2.0; see
+`pet-render/assets/Roboto-LICENSE.txt`. The GPT animation assets are licensed
+under CC BY-NC-SA 4.0, are not part of the MIT-licensed source tree, and are
+published through the package registry; see
+[`pet-render/assets/gpt/NOTICE.md`](pet-render/assets/gpt/NOTICE.md).

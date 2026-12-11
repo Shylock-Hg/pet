@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 fontdue.workspace = true
+image-webp.workspace = true
 pet-core.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true

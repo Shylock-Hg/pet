@@ -155,6 +155,15 @@ pub struct Pet {
     /// 0 = muddy, 100 = squeaky clean.
     pub cleanliness: f32,
     pub asleep: bool,
+    /// Most recent interaction, used by the renderer to choose an animation.
+    #[serde(default)]
+    pub last_action: Option<Action>,
+    #[serde(default)]
+    pub last_action_ms: u64,
+    /// When the pet last fell asleep.  The renderer uses this as the sleep
+    /// animation's loop origin so passive exhaustion does not freeze it.
+    #[serde(default)]
+    pub sleep_since_ms: u64,
     pub created_at_ms: u64,
     pub last_tick_ms: u64,
 }
@@ -171,6 +180,9 @@ impl Pet {
             happiness: 70.0,
             cleanliness: 88.0,
             asleep: false,
+            last_action: None,
+            last_action_ms: 0,
+            sleep_since_ms: 0,
             created_at_ms: now_ms,
             last_tick_ms: now_ms,
         };
@@ -207,6 +219,7 @@ impl Pet {
             if self.energy >= 100.0 {
                 self.energy = 100.0;
                 self.asleep = false;
+                self.sleep_since_ms = 0;
             }
         } else {
             self.energy -= 0.018 * seconds;
@@ -219,6 +232,7 @@ impl Pet {
             if self.energy <= 0.0 {
                 self.energy = 0.0;
                 self.asleep = true;
+                self.sleep_since_ms = now_ms;
             }
         }
         self.last_tick_ms = now_ms;
@@ -241,6 +255,7 @@ impl Pet {
             Action::Play => {
                 if self.asleep {
                     self.asleep = false;
+                    self.sleep_since_ms = 0;
                 }
                 self.happiness += 14.0;
                 self.energy -= 10.0;
@@ -251,16 +266,19 @@ impl Pet {
             Action::Cuddle => {
                 if self.asleep {
                     self.asleep = false;
+                    self.sleep_since_ms = 0;
                 }
                 self.happiness += 9.0;
                 self.xp += 2;
             }
             Action::Sleep => {
                 self.asleep = true;
+                self.sleep_since_ms = now_ms;
                 self.xp += 1;
             }
             Action::Wake => {
                 self.asleep = false;
+                self.sleep_since_ms = 0;
                 self.xp += 1;
             }
             Action::Clean => {
@@ -271,6 +289,7 @@ impl Pet {
             Action::Dance => {
                 if self.asleep {
                     self.asleep = false;
+                    self.sleep_since_ms = 0;
                 }
                 self.happiness += 11.0;
                 self.energy -= 6.0;
@@ -278,6 +297,8 @@ impl Pet {
                 self.xp += 5;
             }
         }
+        self.last_action = Some(action);
+        self.last_action_ms = now_ms;
         self.last_tick_ms = now_ms;
         self.clamp();
         self.recompute_level();
@@ -391,6 +412,24 @@ mod tests {
     }
 
     #[test]
+    fn natural_sleep_records_its_onset_and_wakes() {
+        let mut pet = Pet::new("Mochi", 0);
+        pet.energy = 0.1;
+        assert!(pet.tick(10_000));
+        assert!(pet.asleep);
+        assert_eq!(pet.energy, 0.0);
+        assert_eq!(pet.sleep_since_ms, 10_000);
+
+        // Further ticks must not move the animation's loop origin.
+        assert!(pet.tick(20_000));
+        assert_eq!(pet.sleep_since_ms, 10_000);
+
+        assert!(pet.tick(120_000));
+        assert!(!pet.asleep);
+        assert_eq!(pet.sleep_since_ms, 0);
+    }
+
+    #[test]
     fn offline_tick_is_capped() {
         let mut pet = Pet::new("Mochi", 0);
         pet.tick(365 * 24 * 3_600_000);
@@ -468,6 +507,15 @@ mod tests {
     }
 
     #[test]
+    fn actions_record_the_last_animation_trigger() {
+        let mut pet = Pet::new("Mochi", 0);
+        assert_eq!(pet.last_action, None);
+        pet.apply(Action::Dance, 5_000);
+        assert_eq!(pet.last_action, Some(Action::Dance));
+        assert_eq!(pet.last_action_ms, 5_000);
+    }
+
+    #[test]
     fn json_roundtrip_keeps_state() {
         let mut pet = Pet::new("Mochi", 0);
         pet.apply(Action::Play, 1_000);
@@ -475,5 +523,7 @@ mod tests {
         let back: Pet = serde_json::from_str(&json).unwrap();
         assert_eq!(back.name, pet.name);
         assert_eq!(back.xp, pet.xp);
+        assert_eq!(back.last_action, Some(Action::Play));
+        assert_eq!(back.last_action_ms, 1_000);
     }
 }

@@ -7,10 +7,15 @@
 //! a `softbuffer` surface.  Keeping rendering here means the pet looks identical
 //! on every platform and can be snapshot-tested without a display server.
 
+mod animation;
+
+use animation::{Animation, Clip};
 use fontdue::{Font, FontSettings};
-use pet_core::{Alert, Mood, Pet, Severity, Species};
+use pet_core::{Action, Alert, Mood, Pet, Severity, Species};
+use std::cell::RefCell;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
+    PixmapPaint, Stroke, Transform,
 };
 
 const REGULAR_FONT: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
@@ -24,6 +29,10 @@ const BUBBLE_Y: f32 = 12.0;
 const BUBBLE_PAD: f32 = 13.0;
 const PET_CX: f32 = LOGICAL_WIDTH / 2.0;
 const PET_CY: f32 = 268.0;
+// The imported 280x252 animation frames sit just above the nameplate and below
+// most alert bubbles.
+const SPRITE_X: f32 = 30.0;
+const SPRITE_Y: f32 = 79.0;
 
 const MENU_WIDTH: f32 = 210.0;
 const MENU_MARGIN: f32 = 6.0;
@@ -147,12 +156,19 @@ impl MenuLayout {
     }
 }
 
+struct CachedFrame {
+    clip: Clip,
+    index: usize,
+    pixmap: Pixmap,
+}
+
 /// Renderer owns the parsed fonts so the desktop and Android loops can render
-/// 12-30 frames per second without re-parsing a font.
+/// 12-30 frames per second without re-parsing a font or animation frame.
 pub struct Renderer {
     scale: f32,
     regular: Font,
     bold: Font,
+    sprite_cache: RefCell<Option<CachedFrame>>,
 }
 
 impl Renderer {
@@ -168,6 +184,7 @@ impl Renderer {
             scale,
             regular,
             bold,
+            sprite_cache: RefCell::new(None),
         })
     }
 
@@ -562,6 +579,103 @@ impl Renderer {
     }
 
     fn draw_pet(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, transform: Transform) {
+        if self.draw_sprite_pet(pixmap, scene, transform) {
+            self.draw_sleep_zs(pixmap, scene, transform);
+            self.draw_nameplate(pixmap, scene.pet, transform);
+            return;
+        }
+        self.draw_vector_pet(pixmap, scene, transform);
+        self.draw_nameplate(pixmap, scene.pet, transform);
+    }
+
+    /// Draw the bundled GPT animation frame for the current scene.
+    fn draw_sprite_pet(
+        &self,
+        pixmap: &mut Pixmap,
+        scene: &Scene<'_>,
+        _transform: Transform,
+    ) -> bool {
+        let Some((animation, index)) = self.scene_animation(scene) else {
+            return false;
+        };
+        let clip = animation.clip();
+        let mut cache = self.sprite_cache.borrow_mut();
+        let refresh = cache
+            .as_ref()
+            .is_none_or(|cached| cached.clip != clip || cached.index != index);
+        if refresh {
+            let Some(frame) = animation.decode(index) else {
+                return false;
+            };
+            *cache = Some(CachedFrame {
+                clip,
+                index,
+                pixmap: frame,
+            });
+        }
+        let Some(cached) = cache.as_ref() else {
+            return false;
+        };
+        let scale = self.scale;
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        let transform =
+            Transform::from_row(scale, 0.0, 0.0, scale, SPRITE_X * scale, SPRITE_Y * scale);
+        pixmap.draw_pixmap(0, 0, cached.pixmap.as_ref(), &paint, transform, None);
+        true
+    }
+
+    fn scene_animation(&self, scene: &Scene<'_>) -> Option<(Animation, usize)> {
+        let pet = scene.pet;
+        let now = scene.now_ms;
+
+        if pet.asleep {
+            let animation = Animation::load(Clip::Sleep)?;
+            let start = if pet.sleep_since_ms != 0 {
+                pet.sleep_since_ms
+            } else if pet.last_action == Some(Action::Sleep) {
+                pet.last_action_ms
+            } else {
+                // Legacy state saved before `sleep_since_ms` existed: use a
+                // global phase rather than restarting the clip every frame.
+                0
+            };
+            return Some((
+                animation,
+                animation.frame_index(now.saturating_sub(start), true),
+            ));
+        }
+
+        if let Some(action) = pet.last_action {
+            if let Some(clip) = animation_for_action(action) {
+                let animation = Animation::load(clip)?;
+                let elapsed = now.saturating_sub(pet.last_action_ms);
+                if elapsed < animation.duration_ms() {
+                    return Some((animation, animation.frame_index(elapsed, false)));
+                }
+            }
+        }
+
+        if let Some(alert) = scene.alerts.first() {
+            let animation = Animation::load(Clip::Alert)?;
+            let elapsed = alert.age_ms(now);
+            if elapsed < animation.duration_ms() {
+                return Some((animation, animation.frame_index(elapsed, false)));
+            }
+        }
+
+        if pet.mood() == Mood::Grumpy {
+            let animation = Animation::load(Clip::Grumpy)?;
+            return Some((animation, animation.frame_index(now, true)));
+        }
+
+        let animation = Animation::load(Clip::Idle)?;
+        Some((animation, animation.frame_index(now, true)))
+    }
+
+    fn draw_vector_pet(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, transform: Transform) {
         let pet = scene.pet;
         let mood = pet.mood();
         let alert_present = !scene.alerts.is_empty();
@@ -899,27 +1013,34 @@ impl Renderer {
             }
         }
 
-        // Floating Zs while asleep.
-        if asleep {
-            for (index, size) in [15.0_f32, 11.0, 8.0].iter().enumerate() {
-                let phase = (time * 0.8 + index as f32 * 0.7).fract();
-                let zx = PET_CX + 55.0 + index as f32 * 11.0;
-                let zy = body_cy - 70.0 - phase * 24.0 - index as f32 * 15.0;
-                draw_text(
-                    pixmap,
-                    &self.bold,
-                    "z",
-                    zx,
-                    zy,
-                    *size,
-                    self.scale,
-                    [90, 82, 112],
-                    (1.0 - phase) * 0.55,
-                );
-            }
-        }
+        self.draw_sleep_zs(pixmap, scene, transform);
+    }
 
-        // Nameplate.
+    fn draw_sleep_zs(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, _transform: Transform) {
+        if !scene.pet.asleep {
+            return;
+        }
+        let time = scene.now_ms as f32 / 1_000.0;
+        for (index, size) in [15.0_f32, 11.0, 8.0].iter().enumerate() {
+            let phase = (time * 0.8 + index as f32 * 0.7).fract();
+            let zx = PET_CX + 55.0 + index as f32 * 11.0;
+            let zy = PET_CY - 70.0 - phase * 24.0 - index as f32 * 15.0;
+            draw_text(
+                pixmap,
+                &self.bold,
+                "z",
+                zx,
+                zy,
+                *size,
+                self.scale,
+                [90, 82, 112],
+                (1.0 - phase) * 0.55,
+            );
+        }
+    }
+
+    fn draw_nameplate(&self, pixmap: &mut Pixmap, pet: &Pet, transform: Transform) {
+        let mood = pet.mood();
         let plate = rounded_rect(PET_CX - 99.0, 336.0, 198.0, 20.0, 10.0);
         fill_path(pixmap, &plate, color(42, 34, 54, 0.56), transform);
         let status_color = mood_color(mood);
@@ -985,6 +1106,18 @@ fn severity_color(severity: Severity) -> [u8; 3] {
         Severity::Success => [59, 178, 115],
         Severity::Warning => [224, 161, 0],
         Severity::Error => [224, 82, 82],
+    }
+}
+
+fn animation_for_action(action: Action) -> Option<Clip> {
+    match action {
+        Action::Feed => Some(Clip::Feed),
+        Action::Play => Some(Clip::Play),
+        Action::Cuddle => Some(Clip::Cuddle),
+        Action::Sleep => Some(Clip::Sleep),
+        Action::Wake => Some(Clip::Wake),
+        Action::Clean => Some(Clip::Clean),
+        Action::Dance => Some(Clip::Dance),
     }
 }
 
@@ -1501,6 +1634,74 @@ mod tests {
             now_ms: 1_000,
         });
         assert_ne!(plain_frame.pixels, linked_frame.pixels);
+    }
+
+    #[test]
+    fn pet_animation_advances_over_time() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let pet = pet();
+        let first = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 1_000,
+        });
+        let later = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 1_125,
+        });
+        assert_ne!(first.pixels, later.pixels);
+    }
+
+    #[test]
+    fn natural_sleep_advances_the_sleep_clip() {
+        if Animation::load(Clip::Sleep).is_none() {
+            return;
+        }
+        let renderer = Renderer::new(1.0).unwrap();
+        let mut pet = pet();
+        pet.energy = 0.1;
+        assert!(pet.tick(10_000));
+        assert!(pet.asleep);
+        let (_, first) = renderer
+            .scene_animation(&Scene {
+                pet: &pet,
+                alerts: &[],
+                now_ms: 10_000,
+            })
+            .unwrap();
+        let (_, later) = renderer
+            .scene_animation(&Scene {
+                pet: &pet,
+                alerts: &[],
+                now_ms: 11_000,
+            })
+            .unwrap();
+        assert_ne!(first, later);
+    }
+
+    #[test]
+    fn an_interaction_selects_its_animation_clip() {
+        if Animation::load(Clip::Dance).is_none() {
+            return;
+        }
+        let renderer = Renderer::new(1.0).unwrap();
+        let mut pet = pet();
+        pet.apply(Action::Dance, 5_000);
+        let mut control = pet.clone();
+        control.last_action = None;
+        control.last_action_ms = 0;
+        let animated = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 5_500,
+        });
+        let fallback = renderer.render(&Scene {
+            pet: &control,
+            alerts: &[],
+            now_ms: 5_500,
+        });
+        assert_ne!(animated.pixels, fallback.pixels);
     }
 
     #[test]
