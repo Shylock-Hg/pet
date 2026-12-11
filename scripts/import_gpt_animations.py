@@ -88,28 +88,6 @@ def local_sheet(source_dir: Path, source: str) -> bytes:
     return path.read_bytes()
 
 
-def trim_blank_frames(frames: list[Image.Image]) -> list[Image.Image]:
-    """Drop transparent padding cells at either end of a source sheet.
-
-    The upstream metadata reports a 120-frame grid for every clip, but several
-    of the current sheets only contain 64 real frames and leave the remaining
-    cells fully transparent.  Those cells make the pet vanish for seconds when
-    a clip loops or holds its last frame, so never encode them into a pack.
-    """
-    def visible(frame: Image.Image) -> bool:
-        return frame.getchannel("A").getbbox() is not None
-
-    first = next((index for index, frame in enumerate(frames) if visible(frame)), None)
-    if first is None:
-        raise ValueError("animation has no visible frames")
-    last = next(
-        index
-        for index in range(len(frames) - 1, first - 1, -1)
-        if visible(frames[index])
-    )
-    return frames[first : last + 1]
-
-
 def make_pack(
     sheet: bytes, fps: int, frame_count: int, columns: int, rows: int
 ) -> bytes:
@@ -131,9 +109,6 @@ def make_pack(
         resized.append(
             image.crop(box).crop(CROP).resize(SIZE, Image.Resampling.LANCZOS)
         )
-    resized = trim_blank_frames(resized)
-    frame_count = len(resized)
-
     frames = []
     chosen_quality = QUALITY_STEPS[-1]
     for quality in QUALITY_STEPS:
