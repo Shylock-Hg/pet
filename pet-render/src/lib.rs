@@ -33,6 +33,10 @@ const PET_CY: f32 = 268.0;
 // most alert bubbles.
 const SPRITE_X: f32 = 30.0;
 const SPRITE_Y: f32 = 79.0;
+// Cross-fade briefly when the active clip changes.  Keeping the previous pose
+// visible while the next clip starts avoids a hard jump (and any one-frame gap)
+// between idle, actions, alerts, and sleep.
+const SPRITE_CROSSFADE_MS: u64 = 180;
 
 const MENU_WIDTH: f32 = 210.0;
 const MENU_MARGIN: f32 = 6.0;
@@ -160,6 +164,12 @@ struct CachedFrame {
     clip: Clip,
     index: usize,
     pixmap: Pixmap,
+    previous: Option<PreviousFrame>,
+}
+
+struct PreviousFrame {
+    pixmap: Pixmap,
+    started_ms: u64,
 }
 
 /// Renderer owns the parsed fonts so the desktop and Android loops can render
@@ -599,23 +609,52 @@ impl Renderer {
             return false;
         };
         let clip = animation.clip();
+        let now = scene.now_ms;
         let mut cache = self.sprite_cache.borrow_mut();
-        let refresh = cache
-            .as_ref()
-            .is_none_or(|cached| cached.clip != clip || cached.index != index);
-        if refresh {
-            let Some(frame) = animation.decode(index) else {
-                return false;
-            };
-            *cache = Some(CachedFrame {
-                clip,
-                index,
-                pixmap: frame,
-            });
+        match cache.as_mut() {
+            None => {
+                let Some(frame) = animation.decode(index) else {
+                    return false;
+                };
+                *cache = Some(CachedFrame {
+                    clip,
+                    index,
+                    pixmap: frame,
+                    previous: None,
+                });
+            }
+            Some(cached) => {
+                if cached.clip != clip {
+                    if let Some(frame) = animation.decode(index) {
+                        cached.previous = Some(PreviousFrame {
+                            pixmap: std::mem::replace(&mut cached.pixmap, frame),
+                            started_ms: now,
+                        });
+                        cached.clip = clip;
+                        cached.index = index;
+                    }
+                } else if cached.index != index {
+                    if let Some(frame) = animation.decode(index) {
+                        cached.pixmap = frame;
+                        cached.index = index;
+                    }
+                }
+                if cached.previous.as_ref().is_some_and(|previous| {
+                    now.saturating_sub(previous.started_ms) >= SPRITE_CROSSFADE_MS
+                }) {
+                    cached.previous = None;
+                }
+            }
         }
         let Some(cached) = cache.as_ref() else {
             return false;
         };
+        let blended = cached.previous.as_ref().and_then(|previous| {
+            let elapsed = now.saturating_sub(previous.started_ms);
+            let progress = (elapsed as f32 / SPRITE_CROSSFADE_MS as f32).clamp(0.0, 1.0);
+            blend_pixmaps(&previous.pixmap, &cached.pixmap, progress)
+        });
+        let sprite = blended.as_ref().unwrap_or(&cached.pixmap);
         let scale = self.scale;
         let paint = PixmapPaint {
             quality: FilterQuality::Bilinear,
@@ -623,7 +662,7 @@ impl Renderer {
         };
         let transform =
             Transform::from_row(scale, 0.0, 0.0, scale, SPRITE_X * scale, SPRITE_Y * scale);
-        pixmap.draw_pixmap(0, 0, cached.pixmap.as_ref(), &paint, transform, None);
+        pixmap.draw_pixmap(0, 0, sprite.as_ref(), &paint, transform, None);
         true
     }
 
@@ -1098,6 +1137,28 @@ impl Palette {
             },
         }
     }
+}
+
+/// Linearly blend two premultiplied-alpha frames.  Both frames come from the
+/// same sprite pack and therefore share dimensions.
+fn blend_pixmaps(from: &Pixmap, to: &Pixmap, progress: f32) -> Option<Pixmap> {
+    let (width, height) = (from.width(), from.height());
+    if (width, height) != (to.width(), to.height()) {
+        return None;
+    }
+    let size = tiny_skia::IntSize::from_wh(width, height)?;
+    let progress = (progress.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let inverse = 255 - progress;
+    let mut pixels = Vec::with_capacity(from.data().len());
+    for (from, to) in from.data().chunks_exact(4).zip(to.data().chunks_exact(4)) {
+        for channel in 0..4 {
+            pixels.push(
+                ((u32::from(from[channel]) * inverse + u32::from(to[channel]) * progress + 127)
+                    / 255) as u8,
+            );
+        }
+    }
+    Pixmap::from_vec(pixels, size)
 }
 
 fn severity_color(severity: Severity) -> [u8; 3] {
@@ -1696,12 +1757,44 @@ mod tests {
             alerts: &[],
             now_ms: 5_500,
         });
-        let fallback = renderer.render(&Scene {
+        // Use a fresh renderer so this compares clip selection rather than the
+        // cross-fade between the two frames just rendered above.
+        let fallback = Renderer::new(1.0).unwrap().render(&Scene {
             pet: &control,
             alerts: &[],
             now_ms: 5_500,
         });
         assert_ne!(animated.pixels, fallback.pixels);
+    }
+
+    #[test]
+    fn switching_clips_cross_fades_from_the_previous_pose() {
+        let Some(dance) = Animation::load(Clip::Dance) else {
+            return;
+        };
+        let renderer = Renderer::new(1.0).unwrap();
+        let mut pet = pet();
+        pet.apply(Action::Dance, 5_000);
+        let end = 5_000 + dance.duration_ms();
+        let last_action_frame = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: end - 1,
+        });
+        let first_idle_frame = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: end,
+        });
+        let after_switch = renderer.render(&Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: end + SPRITE_CROSSFADE_MS + 100,
+        });
+        // At progress zero the old pose is still fully visible, so the switch
+        // cannot produce an empty or abruptly changed frame.
+        assert_eq!(first_idle_frame, last_action_frame);
+        assert_ne!(after_switch.pixels, last_action_frame.pixels);
     }
 
     #[test]
