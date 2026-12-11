@@ -1,5 +1,8 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
+mod drag;
+
+use drag::DragState;
 use pet_audio::{Notifier, SoundConfig};
 use pet_core::{
     default_state_path, load_pet, save_pet, unix_millis, Action, Pet, Species, DEFAULT_LISTEN_ADDR,
@@ -252,6 +255,12 @@ impl Shell {
             Self::Window(window) => window.commit(),
         }
     }
+
+    fn start_window_move(&self, seat: Option<&wl_seat::WlSeat>, serial: u32) {
+        if let (Self::Window(window), Some(seat)) = (self, seat) {
+            window.move_(seat, serial);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -273,7 +282,12 @@ struct App {
     needs_draw: bool,
     exit: bool,
     pointer: Option<wl_pointer::WlPointer>,
+    seat: Option<wl_seat::WlSeat>,
     pointer_position: (f64, f64),
+    drag: Option<DragState>,
+    drag_remainder: (f64, f64),
+    layer_margin: (i32, i32),
+    output: Option<wl_output::WlOutput>,
     menu: Option<OpenMenu>,
     last_tap_ms: u64,
     state_file: PathBuf,
@@ -361,7 +375,12 @@ impl App {
             needs_draw: true,
             exit: false,
             pointer: None,
+            seat: None,
             pointer_position: (0.0, 0.0),
+            drag: None,
+            drag_remainder: (0.0, 0.0),
+            layer_margin: (24, 24),
+            output: None,
             menu: None,
             last_tap_ms: 0,
             state_file: options.state_file.clone(),
@@ -389,6 +408,63 @@ impl App {
     fn menu_hit(&self, open: OpenMenu) -> Option<usize> {
         let (x, y) = self.logical_position();
         self.renderer.menu_hit(&self.menu(open), x, y)
+    }
+
+    /// Maximum layer-shell margins that keep the whole surface on the output.
+    fn layer_limits(&self) -> (i32, i32) {
+        let width = self.renderer.width() as i32;
+        let height = self.renderer.height() as i32;
+        let size = self
+            .output
+            .as_ref()
+            .and_then(|output| self.output_state.info(output))
+            .and_then(|info| info.logical_size);
+        match size {
+            Some((output_width, output_height)) => (
+                (output_width - width).max(0),
+                (output_height - height).max(0),
+            ),
+            // Older compositors may not expose a logical size.  Keep a bound
+            // anyway so a long drag cannot overflow the protocol's i32 margin.
+            None => (i32::MAX / 2, i32::MAX / 2),
+        }
+    }
+
+    /// Move a layer surface by a pointer displacement.  Layer surfaces are
+    /// anchored bottom-right, so increasing the right/bottom margin moves the
+    /// pet left/up.  Returns the displacement that was actually applied.
+    fn move_layer_by(&mut self, delta: (f64, f64)) -> (f64, f64) {
+        let wanted_x = self.drag_remainder.0 + delta.0;
+        let wanted_y = self.drag_remainder.1 + delta.1;
+        let step_x = wanted_x.trunc() as i32;
+        let step_y = wanted_y.trunc() as i32;
+        let (max_right, max_bottom) = self.layer_limits();
+        let (old_right, old_bottom) = self.layer_margin;
+        let new_right = (old_right - step_x).clamp(0, max_right);
+        let new_bottom = (old_bottom - step_y).clamp(0, max_bottom);
+        let applied = (old_right - new_right, old_bottom - new_bottom);
+        if applied != (0, 0) {
+            if let Shell::Layer(layer) = &self.shell {
+                layer.set_margin(0, new_right, new_bottom, 0);
+                layer.commit();
+            }
+            self.layer_margin = (new_right, new_bottom);
+        }
+        // Discard the integer part that was clamped away at an edge, but keep
+        // the fractional part so slow, high-resolution drags stay smooth.
+        self.drag_remainder = (wanted_x - step_x as f64, wanted_y - step_y as f64);
+        (applied.0 as f64, applied.1 as f64)
+    }
+
+    fn pet_click(&mut self, now: u64) {
+        let action = if now.saturating_sub(self.last_tap_ms) < 380 {
+            Action::Feed
+        } else {
+            Action::Cuddle
+        };
+        self.service.interact(action, now);
+        self.last_tap_ms = now;
+        self.needs_draw = true;
     }
 
     fn choose_menu(&mut self, index: usize) {
@@ -489,18 +565,24 @@ impl CompositorHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if surface == self.shell.surface() {
+            self.output = Some(output.clone());
+        }
     }
 
     fn surface_leave(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if surface == self.shell.surface() && self.output.as_ref() == Some(output) {
+            self.output = None;
+        }
     }
 }
 
@@ -590,6 +672,7 @@ impl SeatHandler for App {
     ) {
         if capability == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+            self.seat = Some(seat);
         }
     }
 
@@ -604,6 +687,8 @@ impl SeatHandler for App {
             if let Some(pointer) = self.pointer.take() {
                 pointer.release();
             }
+            self.seat = None;
+            self.drag = None;
         }
     }
 
@@ -634,8 +719,30 @@ impl PointerHandler for App {
                             self.needs_draw = true;
                         }
                     }
+                    let Some(mut drag) = self.drag.take() else {
+                        continue;
+                    };
+                    let was_moved = drag.moved();
+                    if let Some(delta) = drag.motion((event.position.0, event.position.1)) {
+                        if was_moved {
+                            let applied = self.move_layer_by(delta);
+                            drag.record_applied(delta, applied);
+                        } else if matches!(self.shell, Shell::Window(_)) {
+                            // Wayland does not let clients position a normal
+                            // toplevel, so hand the drag to the compositor.
+                            self.shell
+                                .start_window_move(self.seat.as_ref(), drag.serial);
+                            self.drag_remainder = (0.0, 0.0);
+                            self.pointer_position = (event.position.0, event.position.1);
+                            continue;
+                        } else {
+                            let applied = self.move_layer_by(delta);
+                            drag.record_applied(delta, applied);
+                        }
+                    }
+                    self.drag = Some(drag);
                 }
-                PointerEventKind::Press { button, .. } => {
+                PointerEventKind::Press { button, serial, .. } => {
                     let now = unix_millis();
                     if button == BTN_RIGHT {
                         let (x, y) = self.logical_position();
@@ -669,13 +776,32 @@ impl PointerHandler for App {
                             open_url(url);
                         }
                         self.service.dismiss_oldest(now);
-                    } else if now.saturating_sub(self.last_tap_ms) < 380 {
-                        self.service.interact(Action::Feed, now);
-                    } else {
-                        self.service.interact(Action::Cuddle, now);
+                        self.last_tap_ms = now;
+                        self.needs_draw = true;
+                        continue;
                     }
-                    self.last_tap_ms = now;
-                    self.needs_draw = true;
+                    // A plain click still cuddles/feeds; pressing and moving
+                    // becomes a drag once the pointer crosses the threshold.
+                    self.drag = Some(DragState::new(
+                        (event.position.0, event.position.1),
+                        now,
+                        serial,
+                    ));
+                }
+                PointerEventKind::Release { button, .. } => {
+                    if button != BTN_LEFT {
+                        continue;
+                    }
+                    if let Some(drag) = self.drag.take() {
+                        if !drag.moved() {
+                            self.pet_click(drag.press_ms);
+                        }
+                    }
+                    self.drag_remainder = (0.0, 0.0);
+                }
+                PointerEventKind::Leave { .. } => {
+                    // A Wayland pointer keeps its focus while a button is held,
+                    // so leaving without a release should not lose the drag.
                 }
                 _ => {}
             }
@@ -782,9 +908,10 @@ fn print_help() {
                --no-sound        do not play a chime for new alerts\n\
            -h, --help            show this help\n\
          \n\
-         Click the pet to cuddle, double-click to feed, click a bubble to dismiss\n\
-         it, and right-click for the full action menu. A bubble with a URL opens\n\
-         it in your browser when clicked. The pet never captures\n\
-         keyboard input; use the 'Quit pet' menu entry to close it.\n"
+         Drag the pet with the left mouse button to move it, click to cuddle,\n\
+         double-click to feed, click a bubble to dismiss it, and right-click for\n\
+         the full action menu. A bubble with a URL opens it in your browser when\n\
+         clicked. The pet never captures keyboard input; use the 'Quit pet' menu\n\
+         entry to close it.\n"
     );
 }

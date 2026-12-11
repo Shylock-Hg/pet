@@ -73,6 +73,13 @@ If layer shell is unavailable (a compositor without the protocol, or
 window and prints a notice. The pet remains functional but cannot be guaranteed
 to stay above other windows.
 
+Dragging with the left mouse button moves the layer surface by adjusting its
+bottom-right margins. The margins are clamped to the current output so the pet
+cannot be dragged completely off-screen. On the `xdg-shell` fallback the client
+cannot position its own toplevel, so the app hands the drag to the compositor's
+interactive move request. A short press without crossing the drag threshold
+remains a click and triggers the usual cuddle/feed action.
+
 The drawing area is the whole 340×360 logical canvas. The transparent region is
 still inside the layer surface, so clicks near the pet are captured by the pet
 window rather than passed through. A future improvement is to set a tighter

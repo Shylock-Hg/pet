@@ -13,7 +13,8 @@ show alerts sent by any local program over a tiny HTTP API.
   compositors without layer-shell support.
 - **A real little pet** — mood, hunger, energy, happiness, cleanliness, levels,
   passive time-based simulation, idle bobbing, blinking, tail wagging, sleeping
-  `z`s, dirt spots, and species-specific art (cat, fox, slime).
+  `z`s, dirt spots, and species-specific art (cat, fox, slime). Drag it with the
+  left mouse button to move it anywhere on the screen.
 - **Alerts with an interface** — `POST` JSON/plain-text/form data to the local
   API; alerts appear as a speech bubble, play a severity-specific chime, and can
   be dismissed by clicking, `petctl`, or `DELETE`. An optional `url` turns the
@@ -72,11 +73,12 @@ curl -s http://127.0.0.1:47831/v1/alerts \
 cargo run -p petctl -- interact cuddle
 ```
 
-Click the pet to cuddle, double-click to feed, click a bubble to dismiss it,
-and right-click for the action menu. If a bubble has a URL, clicking it also
-opens the link in your default browser (using `xdg-open`, `gio open`, or
-`sensible-browser`). The pet is a passive overlay and never captures keyboard
-input; use the *Quit pet* entry in its menu to close it.
+Drag the pet with the left mouse button to move it, click to cuddle, and
+double-click to feed. Click a bubble to dismiss it, and right-click for the
+action menu. If a bubble has a URL, clicking it also opens the link in your
+default browser (using `xdg-open`, `gio open`, or `sensible-browser`). The pet
+is a passive overlay and never captures keyboard input; use the *Quit pet* entry
+in its menu to close it.
 
 ### No desktop session?
 
