@@ -4,7 +4,7 @@ A small desktop virtual pet written in Rust. It lives on a Wayland desktop in
 a transparent, always-on-top `wlr-layer-shell` surface, reacts to clicks, and can
 show alerts sent by any local program over a tiny HTTP API.
 
-![The pet showing a build-finished alert](https://forgejo.shylockhg.me/api/packages/shylock-bot/generic/pet-gpt-animations/gpt-1/preview.gif)
+![The pet showing a build-finished alert](https://forgejo.shylockhg.me/api/packages/shylock/generic/pet-gpt-animations/gpt-2/preview.gif)
 
 ## What works today
 
@@ -288,15 +288,16 @@ files, so they are **not committed to git**. They are published to the Forgejo
 generic package registry:
 
 ```text
-https://forgejo.shylockhg.me/api/packages/shylock/generic/pet-gpt-animations/gpt-1
+https://forgejo.shylockhg.me/api/packages/shylock/generic/pet-gpt-animations/gpt-2
 ```
 
-`pet-render/build.rs` copies the packs from `PET_ANIMATIONS_DIR` when set, then
-falls back to the package registry download (the repository-owner package
-first, then a temporary bot mirror while the owner upload is pending). If
-neither is available, the app still builds and uses the original procedural
-artwork as a fallback. The animated preview above is also served from the
-package registry, not from git. To regenerate or republish the packs:
+`pet-render/build.rs` looks for local packs in `pet-render/assets/gpt` or the
+directory set by `PET_ANIMATIONS_DIR`. It can also download them from the
+repository's package registry. If no packs are available, the app builds with
+procedural artwork. The registry also serves the animated preview above.
+Regenerate local `gpt-1` packs to pick up the corrected frame order. The full
+packs are about 2–2.5 MB each. To regenerate or republish them, run the following
+from the repository root.
 
 ```sh
 python3 scripts/import_gpt_animations.py

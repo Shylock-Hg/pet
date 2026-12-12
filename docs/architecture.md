@@ -52,13 +52,12 @@ The pet itself is a frame from the imported GPT animation pack. `pet-core`
 records the last interaction and its timestamp, and the renderer uses that to
 choose a one-shot action clip or a looping idle/sleep/grumpy clip. The frame
 packs are random-access files, so only the visible 280x252 WebP frame is decoded
-and cached instead of keeping a full spritesheet in memory. The upstream
-metadata defines 120 frames at 12 fps, so the renderer preserves that full
-10-second timeline to stay aligned with the upstream web preview, including the
-transparent padding cells that some upstream sheets contain after their visible
-portion. Changing clips cross-fades over a short interval instead of snapping
-between poses. If the packs are not available, the renderer falls back to the
-original procedural pet so a build still works offline.
+and cached instead of keeping a full spritesheet in memory. The importer reads
+each sheet left to right, top to bottom, following the upstream web preview.
+The renderer uses the upstream metadata to play the full 120-frame timeline at
+12 fps over 10 seconds. Changing clips cross-fades over a short interval. If
+the packs are not available, the renderer falls back to the original procedural
+pet so a build still works offline.
 
 - The Wayland frontend copies BGRA pixels into a `wl_shm` `ARGB8888` buffer.
 - Android converts it to `0xAARRGGBB` words and alpha-composites it onto a

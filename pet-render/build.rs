@@ -25,13 +25,10 @@ const FILES: [&str; 10] = [
     "grumpy.petpack",
     "alert.petpack",
 ];
-const REGISTRY_BASES: [&str; 2] = [
-    "https://forgejo.shylockhg.me/api/packages/shylock/generic/pet-gpt-animations/gpt-1",
-    // Temporary mirror published by the bot account until the package is
-    // uploaded under the repository owner.
-    "https://forgejo.shylockhg.me/api/packages/shylock-bot/generic/pet-gpt-animations/gpt-1",
-];
-const MAGIC: &[u8] = b"GPTPK001";
+const REGISTRY_BASE: &str =
+    "https://forgejo.shylockhg.me/api/packages/shylock/generic/pet-gpt-animations/gpt-2";
+// GPTPK001 packs were generated with the spritesheet axes swapped.
+const MAGIC: &[u8] = b"GPTPK002";
 
 fn main() {
     println!("cargo:rerun-if-env-changed=PET_ANIMATIONS_DIR");
@@ -45,13 +42,7 @@ fn main() {
     let local_dir = env::var_os("PET_ANIMATIONS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest.join("assets/gpt"));
-    let bases = match env::var("PET_ANIMATIONS_URL") {
-        Ok(base) => vec![base],
-        Err(_) => REGISTRY_BASES
-            .iter()
-            .map(|base| (*base).to_owned())
-            .collect(),
-    };
+    let base = env::var("PET_ANIMATIONS_URL").unwrap_or_else(|_| REGISTRY_BASE.to_owned());
 
     for file in FILES {
         let destination = out_dir.join(file);
@@ -62,18 +53,10 @@ fn main() {
         if is_valid(&destination) {
             continue;
         }
-        let mut fetched = false;
-        for base in &bases {
-            let url = format!("{}/{file}", base.trim_end_matches('/'));
-            if download(&url, &destination) {
-                fetched = true;
-                break;
-            }
-            println!("cargo:warning=could not fetch {file} from {url}");
-        }
-        if !fetched {
+        let url = format!("{}/{file}", base.trim_end_matches('/'));
+        if !download(&url, &destination) {
             println!(
-                "cargo:warning=no animation pack available for {file}; pet will use fallback artwork"
+                "cargo:warning=could not fetch {file} from {url}; pet will use fallback artwork"
             );
             fs::write(&destination, []).expect("write empty animation placeholder");
         }

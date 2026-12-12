@@ -8,7 +8,7 @@ small random-access pack that the Rust renderer can decode one frame at a time.
 
 Each output file uses this little-endian layout::
 
-    magic      8 bytes  b"GPTPK001"
+    magic      8 bytes  b"GPTPK002"
     fps        u16
     frames     u16
     width      u16
@@ -37,18 +37,14 @@ from pathlib import Path
 
 from PIL import Image
 
-MAGIC = b"GPTPK001"
+MAGIC = b"GPTPK002"
 UPSTREAM = "https://raw.githubusercontent.com/hunmer/aboutme-pets/main/pets/gpt"
 # Crop the landscape source around the character, including the widest action
 # effects (x=120..520 in the 640px source frame), then scale to a size that
 # leaves room for the alert bubble and nameplate on pet's 340x360 canvas.
 CROP = (120, 0, 520, 360)
 SIZE = (280, 252)
-# Forgejo's HTTPS reverse proxy rejects uploads over 1 MiB with HTTP 413, so
-# keep each pack below that limit.  The quality search only affects the lossy
-# WebP compression, not the frame count or animation speed.
-MAX_PACK_BYTES = 950_000
-QUALITY_STEPS = (85, 80, 75, 70, 65, 60, 55, 50, 45, 40, 35, 30)
+WEBP_QUALITY = 85
 
 ANIMATIONS = {
     "idle": "待机呼吸休闲",
@@ -97,35 +93,19 @@ def make_pack(
     if frame_width * columns != image.width or frame_height * rows != image.height:
         raise ValueError("sprite sheet size is not a multiple of its grid")
 
-    resized = []
+    frames = []
     for index in range(frame_count):
-        column, row = divmod(index, columns)
+        row, column = divmod(index, columns)
         box = (
             column * frame_width,
             row * frame_height,
             (column + 1) * frame_width,
             (row + 1) * frame_height,
         )
-        resized.append(
-            image.crop(box).crop(CROP).resize(SIZE, Image.Resampling.LANCZOS)
-        )
-    frames = []
-    chosen_quality = QUALITY_STEPS[-1]
-    for quality in QUALITY_STEPS:
-        frames = []
-        for frame in resized:
-            output = io.BytesIO()
-            frame.save(output, format="WEBP", quality=quality, method=4)
-            frames.append(output.getvalue())
-        table_size = len(frames) * 8
-        total = 16 + table_size + sum(len(frame) for frame in frames)
-        if total <= MAX_PACK_BYTES:
-            chosen_quality = quality
-            break
-    else:
-        raise ValueError(
-            f"animation {frame_count} frames still exceeds {MAX_PACK_BYTES} bytes"
-        )
+        frame = image.crop(box).crop(CROP).resize(SIZE, Image.Resampling.LANCZOS)
+        output = io.BytesIO()
+        frame.save(output, format="WEBP", quality=WEBP_QUALITY, method=4)
+        frames.append(output.getvalue())
 
     table_size = len(frames) * 8
     offset = 0
@@ -142,7 +122,7 @@ def make_pack(
         output += frame
     assert len(output) == payload_start + offset
     print(
-        f"  quality {chosen_quality}, {len(output)} bytes",
+        f"  quality {WEBP_QUALITY}, {len(output)} bytes",
         file=sys.stderr,
     )
     return bytes(output)

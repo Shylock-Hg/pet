@@ -13,7 +13,7 @@ not be used commercially, and redistributed derivatives must keep the same
 licence and attribution. See the upstream README for details.
 
 The generated packs are intentionally not committed to git. They are published
-to the Forgejo generic package registry as `shylock/pet-gpt-animations/gpt-1`
+to the Forgejo generic package registry as `shylock/pet-gpt-animations/gpt-2`
 and fetched by `pet-render/build.rs`. To recreate them from upstream, run:
 
 ```sh

@@ -4,7 +4,7 @@ use image_webp::WebPDecoder;
 use std::io::Cursor;
 use tiny_skia::{IntSize, Pixmap};
 
-const MAGIC: &[u8; 8] = b"GPTPK001";
+const MAGIC: &[u8; 8] = b"GPTPK002";
 const HEADER_LEN: usize = 16;
 const TABLE_ENTRY_LEN: usize = 8;
 
@@ -180,7 +180,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_bundled_clip_decodes_its_first_and_last_frame() {
+    fn every_bundled_clip_has_visible_first_and_last_frames() {
         for clip in [
             Clip::Idle,
             Clip::Sleep,
@@ -208,6 +208,7 @@ mod tests {
             assert_eq!((first.width(), first.height()), (280, 252));
             assert_eq!((last.width(), last.height()), (280, 252));
             assert!(first.data().iter().skip(3).step_by(4).any(|a| *a > 0));
+            assert!(last.data().iter().skip(3).step_by(4).any(|a| *a > 0));
         }
     }
 

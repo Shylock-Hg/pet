@@ -13,7 +13,7 @@ Environment:
     FORGEJO_USER            username for basic auth (default: shylock-bot)
     FORGEJO_PACKAGE_OWNER   package owner (default: shylock)
     FORGEJO_PACKAGE_NAME    package name (default: pet-gpt-animations)
-    FORGEJO_PACKAGE_VERSION package version (default: gpt-1)
+    FORGEJO_PACKAGE_VERSION package version (default: gpt-2)
     FORGEJO_LINK_REPO       optional owner/repo to link the package to, e.g.
                             shylock/pet; the repository owner must match
                             FORGEJO_PACKAGE_OWNER. Without a link it only
@@ -81,7 +81,7 @@ def main() -> None:
     user = os.environ.get("FORGEJO_USER", "shylock-bot")
     owner = os.environ.get("FORGEJO_PACKAGE_OWNER", "shylock")
     package = os.environ.get("FORGEJO_PACKAGE_NAME", "pet-gpt-animations")
-    version = os.environ.get("FORGEJO_PACKAGE_VERSION", "gpt-1")
+    version = os.environ.get("FORGEJO_PACKAGE_VERSION", "gpt-2")
     link_repo = os.environ.get("FORGEJO_LINK_REPO")
     link_repo_name = parse_link_repo(link_repo, owner) if link_repo else None
     if not token:
