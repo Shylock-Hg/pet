@@ -299,7 +299,7 @@ fn normalize_url(raw: Option<&str>) -> Result<Option<String>, AlertError> {
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let url = sanitize(raw).trim().to_owned();
+    let mut url = sanitize(raw).trim().to_owned();
     if url.is_empty() {
         return Ok(None);
     }
@@ -316,6 +316,9 @@ fn normalize_url(raw: Option<&str>) -> Result<Option<String>, AlertError> {
     if authority.is_empty() || authority.starts_with(':') {
         return Err(AlertError::InvalidUrl);
     }
+    // Both platform launchers require a lowercase scheme. Preserve the rest verbatim.
+    let scheme_len = scheme.len();
+    url[..scheme_len].make_ascii_lowercase();
     Ok(Some(url))
 }
 
@@ -439,14 +442,14 @@ mod tests {
     fn url_is_optional_and_validated() {
         let alert = AlertRequest {
             body: "Build done".into(),
-            url: Some("  https://ci.example.com/builds/42?ok=1  ".into()),
+            url: Some("  HtTpS://ci.example.com/Builds/42?ok=1#Comment  ".into()),
             ..Default::default()
         }
         .into_alert(0)
         .unwrap();
         assert_eq!(
             alert.url.as_deref(),
-            Some("https://ci.example.com/builds/42?ok=1")
+            Some("https://ci.example.com/Builds/42?ok=1#Comment")
         );
 
         for url in [

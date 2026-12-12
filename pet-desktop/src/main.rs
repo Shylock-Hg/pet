@@ -1,6 +1,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 mod drag;
+mod links;
 
 use drag::DragState;
 use pet_audio::{Notifier, SoundConfig};
@@ -47,7 +48,6 @@ use smithay_client_toolkit::{
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1128,7 +1128,7 @@ impl PointerHandler for App {
                             .is_some_and(|alert| self.renderer.alert_hit(alert, x, y));
                     if alert_hit {
                         if let Some(url) = state.alerts[0].url.as_deref() {
-                            open_url(url);
+                            links::open_url(url);
                         }
                         self.service.dismiss_oldest(now);
                         self.last_tap_ms = now;
@@ -1182,31 +1182,6 @@ impl ProvidesRegistryState for App {
     }
 
     registry_handlers![OutputState, SeatState];
-}
-
-/// Open an http(s) link using the first available desktop opener.
-fn open_url(url: &str) {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        eprintln!("pet-desktop: refusing to open non-http URL");
-        return;
-    }
-
-    let openers: [(&str, &[&str]); 3] = [
-        ("xdg-open", &[]),
-        ("gio", &["open"]),
-        ("sensible-browser", &[]),
-    ];
-    let mut last_error = None;
-    for (program, args) in openers {
-        match Command::new(program).args(args).arg(url).spawn() {
-            Ok(_) => return,
-            Err(error) => last_error = Some(format!("{program}: {error}")),
-        }
-    }
-    eprintln!(
-        "pet-desktop: could not open {url} ({}); install xdg-utils or gio",
-        last_error.unwrap_or_else(|| "no opener available".to_owned())
-    );
 }
 
 fn parse_args() -> Result<Options, String> {
