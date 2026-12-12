@@ -35,12 +35,16 @@ impl Client {
     }
 
     pub fn default_local() -> Self {
-        let base =
-            std::env::var("PET_URL").unwrap_or_else(|_| format!("http://{DEFAULT_LISTEN_ADDR}"));
-        let token = std::env::var("PET_API_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty());
-        Self { base, token }
+        Self::from_options(None, None)
+    }
+
+    /// Resolve each CLI override independently, then normalize the target.
+    pub fn from_options(base: Option<String>, token: Option<String>) -> Self {
+        let base = base
+            .or_else(|| std::env::var("PET_URL").ok())
+            .unwrap_or_else(|| format!("http://{DEFAULT_LISTEN_ADDR}"));
+        let token = token.or_else(|| std::env::var("PET_API_TOKEN").ok());
+        Self::new(base).with_token(token.unwrap_or_default())
     }
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {

@@ -12,7 +12,7 @@ mod animation;
 use animation::{Animation, Clip};
 use fontdue::{Font, FontSettings};
 use pet_core::{Action, Alert, Mood, Pet, Severity, Species};
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
     PixmapPaint, Stroke, Transform,
@@ -117,6 +117,27 @@ pub struct Scene<'a> {
     pub now_ms: u64,
 }
 
+/// Click target from one rendered scene, in logical canvas coordinates.
+pub struct AlertTarget {
+    pub id: String,
+    bounds: (f32, f32, f32, f32),
+}
+
+impl AlertTarget {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let (bx, by, bw, bh) = self.bounds;
+        x >= bx && x < bx + bw && y >= by && y < by + bh
+    }
+}
+
+struct AlertLayout {
+    id: String,
+    title: Vec<String>,
+    body: Vec<String>,
+    link: Option<String>,
+    height: f32,
+}
+
 /// A small action menu drawn over the pet canvas.
 #[derive(Debug, Clone, Copy)]
 pub struct Menu<'a> {
@@ -181,6 +202,7 @@ pub struct Renderer {
     regular: Font,
     bold: Font,
     sprite_cache: RefCell<Option<CachedFrame>>,
+    alert_cache: RefCell<Option<AlertLayout>>,
 }
 
 impl Renderer {
@@ -197,6 +219,7 @@ impl Renderer {
             regular,
             bold,
             sprite_cache: RefCell::new(None),
+            alert_cache: RefCell::new(None),
         })
     }
 
@@ -314,12 +337,14 @@ impl Renderer {
     }
 
     /// The bubble rectangle for an alert in logical canvas coordinates:
-    /// `(x, y, width, height)`.  The animation slide is ignored so this can be
-    /// used for pointer hit-testing.
+    /// `(x, y, width, height)`. Use `alert_target` for animated frames.
     pub fn alert_bounds(&self, alert: &Alert) -> (f32, f32, f32, f32) {
-        let (title_lines, body_lines) = self.alert_lines(alert);
-        let height = alert_bubble_height(&title_lines, &body_lines, alert.url.is_some());
-        (BUBBLE_X, BUBBLE_Y, BUBBLE_W, height)
+        (
+            BUBBLE_X,
+            BUBBLE_Y,
+            BUBBLE_W,
+            self.alert_layout(alert).height,
+        )
     }
 
     /// Whether a logical canvas coordinate falls inside the visible alert
@@ -329,27 +354,39 @@ impl Renderer {
         x >= bx && x < bx + bw && y >= by && y < by + bh
     }
 
-    fn alert_lines(&self, alert: &Alert) -> (Vec<String>, Vec<String>) {
-        let title_size = 17.0;
-        let body_size = 13.5;
-        let max_text_width = BUBBLE_W - BUBBLE_PAD * 2.0 - 18.0;
-        let title_lines = wrap_text(
-            &self.bold,
-            &alert.title,
-            title_size,
-            self.scale,
-            max_text_width,
-            2,
-        );
-        let body_lines = wrap_text(
-            &self.regular,
-            &alert.body,
-            body_size,
-            self.scale,
-            BUBBLE_W - BUBBLE_PAD * 2.0,
-            5,
-        );
-        (title_lines, body_lines)
+    /// Save this alongside the presented frame. A queue snapshot taken at
+    /// click time can already refer to a different alert.
+    pub fn alert_target(&self, scene: &Scene<'_>) -> Option<AlertTarget> {
+        let alert = scene.alerts.first()?;
+        let (_, y) = bubble_appearance(alert, scene.now_ms)?;
+        Some(AlertTarget {
+            id: alert.id.clone(),
+            bounds: (BUBBLE_X, y, BUBBLE_W, self.alert_layout(alert).height),
+        })
+    }
+
+    // Alerts are immutable after creation. A renderer has a fixed scale and
+    // only draws the oldest alert, so one cached layout suffices.
+    fn alert_layout(&self, alert: &Alert) -> RefMut<'_, AlertLayout> {
+        let mut cache = self.alert_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|layout| layout.id != alert.id) {
+            let width = BUBBLE_W - BUBBLE_PAD * 2.0;
+            let title = wrap_text(&self.bold, &alert.title, 17.0, self.scale, width - 18.0, 2);
+            let body = wrap_text(&self.regular, &alert.body, 13.5, self.scale, width, 5);
+            let link = alert
+                .url
+                .as_ref()
+                .and_then(|url| wrap_text(&self.regular, url, 10.0, self.scale, width, 1).pop());
+            let height = alert_bubble_height(&title, &body, link.is_some());
+            *cache = Some(AlertLayout {
+                id: alert.id.clone(),
+                title,
+                body,
+                link,
+                height,
+            });
+        }
+        RefMut::map(cache, |layout| layout.as_mut().unwrap())
     }
 
     /// Place a menu near its origin while keeping the whole panel on the canvas.
@@ -471,26 +508,17 @@ impl Renderer {
         waiting: usize,
         transform: Transform,
     ) {
-        let age = alert.age_ms(scene.now_ms);
-        let enter = (age as f32 / 180.0).clamp(0.0, 1.0);
-        let remaining = alert.remaining_fraction(scene.now_ms);
-        let exit = (remaining / 0.12).clamp(0.0, 1.0);
-        let alpha = enter.min(exit);
-        if alpha <= 0.001 {
+        let Some((alpha, bubble_y)) = bubble_appearance(alert, scene.now_ms) else {
             return;
-        }
-        let slide = (1.0 - enter) * (1.0 - enter) * -14.0;
-
+        };
         let title_size = 17.0;
         let body_size = 13.5;
         let link_size = 10.0;
         let meta_size = 9.5;
-        let (title_lines, body_lines) = self.alert_lines(alert);
-        let title_height = title_lines.len() as f32 * 20.0;
-        let body_height = body_lines.len() as f32 * 16.5;
-        let has_link = alert.url.is_some();
-        let bubble_h = alert_bubble_height(&title_lines, &body_lines, has_link);
-        let bubble_y = BUBBLE_Y + slide;
+        let layout = self.alert_layout(alert);
+        let title_height = layout.title.len() as f32 * 20.0;
+        let body_height = layout.body.len() as f32 * 16.5;
+        let bubble_h = layout.height;
         let bubble_bottom = bubble_y + bubble_h;
 
         // Soft drop shadow.
@@ -535,7 +563,7 @@ impl Renderer {
         let icon_gap = 20.0;
         let text_x = BUBBLE_X + BUBBLE_PAD + icon_gap;
         let mut title_y = bubble_y + BUBBLE_PAD - 1.0;
-        for line in &title_lines {
+        for line in &layout.title {
             draw_text(
                 pixmap,
                 &self.bold,
@@ -552,7 +580,7 @@ impl Renderer {
 
         let body_x = BUBBLE_X + BUBBLE_PAD;
         let mut body_y = bubble_y + BUBBLE_PAD + title_height + 3.0;
-        for line in &body_lines {
+        for line in &layout.body {
             draw_text(
                 pixmap,
                 &self.regular,
@@ -568,40 +596,29 @@ impl Renderer {
         }
 
         // A link row makes it obvious that clicking the bubble will open a URL.
-        if let Some(url) = alert.url.as_deref() {
+        if let Some(line) = &layout.link {
             let link_y = bubble_y + BUBBLE_PAD + title_height + 3.0 + body_height + 1.0;
-            let link_line = wrap_text(
+            draw_text(
+                pixmap,
                 &self.regular,
-                url,
+                line,
+                body_x,
+                link_y,
                 link_size,
                 self.scale,
-                BUBBLE_W - BUBBLE_PAD * 2.0,
-                1,
+                [54, 92, 168],
+                alpha,
             );
-            if let Some(line) = link_line.first() {
-                draw_text(
+            let width = text_width(&self.regular, line, link_size, self.scale);
+            if let Some(underline) = line_path(body_x, link_y + 12.0, body_x + width, link_y + 12.0)
+            {
+                stroke_path(
                     pixmap,
-                    &self.regular,
-                    line,
-                    body_x,
-                    link_y,
-                    link_size,
-                    self.scale,
-                    [54, 92, 168],
-                    alpha,
+                    &underline,
+                    color(54, 92, 168, 0.55 * alpha),
+                    1.0,
+                    transform,
                 );
-                let width = text_width(&self.regular, line, link_size, self.scale);
-                if let Some(underline) =
-                    line_path(body_x, link_y + 12.0, body_x + width, link_y + 12.0)
-                {
-                    stroke_path(
-                        pixmap,
-                        &underline,
-                        color(54, 92, 168, 0.55 * alpha),
-                        1.0,
-                        transform,
-                    );
-                }
             }
         }
 
@@ -1354,6 +1371,14 @@ fn arc_path(cx: f32, cy: f32, rx: f32, ry: f32, start: f32, end: f32) -> Option<
     builder.finish()
 }
 
+fn bubble_appearance(alert: &Alert, now_ms: u64) -> Option<(f32, f32)> {
+    let enter = (alert.age_ms(now_ms) as f32 / 180.0).clamp(0.0, 1.0);
+    let exit = (alert.remaining_fraction(now_ms) / 0.12).clamp(0.0, 1.0);
+    let alpha = enter.min(exit);
+    let slide = (1.0 - enter) * (1.0 - enter) * -14.0;
+    (alpha > 0.001).then_some((alpha, BUBBLE_Y + slide))
+}
+
 fn alert_bubble_height(title_lines: &[String], body_lines: &[String], has_link: bool) -> f32 {
     let title_height = title_lines.len() as f32 * 20.0;
     let body_height = body_lines.len() as f32 * 16.5;
@@ -1493,61 +1518,65 @@ fn wrap_text(
     max_width: f32,
     max_lines: usize,
 ) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let advance = |ch| font.metrics(ch, size * scale).advance_width / scale;
+    let space = advance(' ');
     let mut lines = Vec::new();
-    for paragraph in text.lines() {
-        if paragraph.trim().is_empty() {
-            if !lines.is_empty() {
-                lines.push(String::new());
-            }
-            continue;
+    let mut truncated = false;
+    'paragraphs: for paragraph in text.lines() {
+        if lines.len() == max_lines {
+            truncated = true;
+            break;
         }
-        let mut current = String::new();
+        let mut line = String::new();
+        let mut width = 0.0;
         for word in paragraph.split_whitespace() {
-            let candidate = if current.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{current} {word}")
-            };
-            if measure_text(font, &candidate, size, scale) <= max_width {
-                current = candidate;
-                continue;
-            }
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-            }
-            // Break words that are longer than the bubble.
-            let mut rest = word.to_owned();
-            while measure_text(font, &rest, size, scale) > max_width && rest.chars().count() > 1 {
-                let mut cut = rest.chars().count();
-                while cut > 1 {
-                    let candidate: String = rest.chars().take(cut).collect();
-                    if measure_text(font, &candidate, size, scale) <= max_width {
-                        break;
-                    }
-                    cut -= 1;
+            // Keep whole words together whenever possible.
+            if !line.is_empty() {
+                let joined = width + space + measure_text(font, word, size, scale);
+                if joined <= max_width {
+                    line.push(' ');
+                    line.push_str(word);
+                    width = joined;
+                    continue;
                 }
-                let head: String = rest.chars().take(cut).collect();
-                let tail: String = rest.chars().skip(cut).collect();
-                lines.push(head);
-                rest = tail;
+                lines.push(std::mem::take(&mut line));
+                if lines.len() == max_lines {
+                    truncated = true;
+                    break 'paragraphs;
+                }
+                width = 0.0;
             }
-            current = rest;
+            // Split an oversized word in one pass, stopping at the last
+            // visible line even for a long, unbroken link.
+            for ch in word.chars() {
+                let next = advance(ch);
+                if !line.is_empty() && width + next > max_width {
+                    lines.push(std::mem::take(&mut line));
+                    if lines.len() == max_lines {
+                        truncated = true;
+                        break 'paragraphs;
+                    }
+                    width = 0.0;
+                }
+                line.push(ch);
+                width += next;
+            }
         }
-        if !current.is_empty() {
-            lines.push(current);
+        if !line.is_empty() || !lines.is_empty() {
+            lines.push(line);
         }
     }
-
-    if lines.len() > max_lines {
-        lines.truncate(max_lines);
-        if let Some(last) = lines.last_mut() {
-            while !last.is_empty()
-                && measure_text(font, &format!("{last}…"), size, scale) > max_width
-            {
-                last.pop();
-            }
-            last.push('…');
+    if truncated {
+        let last = lines.last_mut().unwrap();
+        let mut width = measure_text(font, last, size, scale) + advance('…');
+        while width > max_width {
+            let Some(ch) = last.pop() else { break };
+            width -= advance(ch);
         }
+        last.push('…');
     }
     if lines.is_empty() {
         lines.push(String::new());
@@ -1740,6 +1769,56 @@ mod tests {
         assert!(!renderer.alert_hit(&plain, bx - 1.0, by + 1.0));
         assert!(!renderer.alert_hit(&plain, bx + 1.0, by + bh));
         assert!(renderer.alert_bounds(&linked).3 > bh);
+    }
+
+    #[test]
+    fn target_tracks_the_visible_frame_and_keeps_its_id() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let pet = pet();
+        let alerts = [alert("first", "shown"), alert("second", "queued")];
+        let mut scene = Scene {
+            pet: &pet,
+            alerts: &alerts,
+            now_ms: 0,
+        };
+        assert!(renderer.alert_target(&scene).is_none());
+        scene.now_ms = 45;
+        let first = renderer.alert_target(&scene).unwrap();
+        assert!(first.contains(100.0, BUBBLE_Y - 2.0));
+        scene.now_ms = 1_000;
+        scene.alerts = &alerts[1..];
+        let second = renderer.alert_target(&scene).unwrap();
+        assert!(!second.contains(100.0, BUBBLE_Y - 2.0));
+        assert_eq!(first.id, alerts[0].id);
+        assert_eq!(second.id, alerts[1].id);
+        scene.now_ms = alerts[1].expires_at_ms;
+        assert!(renderer.alert_target(&scene).is_none());
+    }
+
+    #[test]
+    fn long_links_and_unicode_words_fit_their_line_limits() {
+        let renderer = Renderer::new(1.5).unwrap();
+        let base = "https://example.com/";
+        let linked = AlertRequest {
+            url: Some(format!(
+                "{base}{}",
+                "x".repeat(pet_core::MAX_ALERT_URL - base.len())
+            )),
+            body: "é".repeat(pet_core::MAX_ALERT_BODY),
+            ..Default::default()
+        }
+        .into_alert(0)
+        .unwrap();
+        let layout = renderer.alert_layout(&linked);
+        let link = layout.link.as_deref().unwrap();
+        assert!(link.starts_with(base) && link.ends_with('…'));
+        let width = BUBBLE_W - 2.0 * BUBBLE_PAD;
+        assert!(measure_text(&renderer.regular, link, 10.0, renderer.scale()) <= width);
+        assert_eq!(layout.body.len(), 5);
+        assert!(layout.body.last().unwrap().ends_with('…'));
+        for line in &layout.body {
+            assert!(measure_text(&renderer.regular, line, 13.5, renderer.scale()) <= width);
+        }
     }
 
     #[test]

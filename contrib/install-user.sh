@@ -78,6 +78,11 @@ if (( EUID == 0 )); then
     exit 1
 fi
 
+if [[ "$CONFIG_HOME" != /* || "$CONFIG_HOME" == *$'\n'* || "$CONFIG_HOME" == *$'\r'* ]]; then
+    echo "XDG_CONFIG_HOME must be an absolute, single-line path." >&2
+    exit 1
+fi
+
 bin_src="$BIN_SRC_DIR/$binary"
 if [[ ! -f "$bin_src" ]]; then
     echo "Missing $bin_src." >&2
@@ -110,16 +115,27 @@ fi
 echo "Installing systemd user unit to $UNIT_DIR/$unit_name..."
 install -Dm644 "$unit_src" "$UNIT_DIR/$unit_name"
 
+dropin_dir="$UNIT_DIR/$unit_name.d"
 # The unit defaults to %h/.local/bin. If PREFIX points somewhere else, add a
 # small drop-in rather than rewriting the packaged unit.
 if [[ "$BIN_DIR" != "$HOME/.local/bin" ]]; then
-    dropin_dir="$UNIT_DIR/$unit_name.d"
     echo "Adding ExecStart drop-in for prefix $PREFIX..."
     install -d -m755 "$dropin_dir"
     cat > "$dropin_dir/exec-start.conf" <<EOF
 [Service]
 ExecStart=
 ExecStart="$BIN_DIR/$binary"
+EOF
+fi
+
+# The user manager may have a different XDG_CONFIG_HOME from this shell.
+# EnvironmentFile takes the entire path, with literal percent signs doubled.
+if [[ "$CONFIG_HOME" != "$HOME/.config" ]]; then
+    install -d -m755 "$dropin_dir"
+    cat > "$dropin_dir/pet-environment.conf" <<EOF
+[Service]
+EnvironmentFile=
+EnvironmentFile=-${ENV_DST//%/%%}
 EOF
 fi
 

@@ -2,17 +2,21 @@
 # Run from the repository root after cargo build -p pet-desktop.
 # Requires KWin, Spectacle, KWayland development files, a C++ compiler,
 # pkg-config, wayland-info, dbus-run-session, curl, jq and English Tesseract.
+# The --redraw cases also require rust-gdb with Python.
 set -euo pipefail
 
 if [[ ${1:-} != --session ]]; then
-    exec dbus-run-session -- bash "$0" --session
+    exec dbus-run-session -- bash "$0" --session "$@"
 fi
 
 work=$(mktemp -d)
 pet=
 kwin=
 cleanup() {
-    if [[ -n ${pet:-} ]]; then kill "$pet" 2>/dev/null || true; fi
+    if [[ -n ${pet:-} ]]; then
+        kill -CONT "$pet" 2>/dev/null || true
+        kill "$pet" 2>/dev/null || true
+    fi
     if [[ -n ${kwin:-} ]]; then kill "$kwin" 2>/dev/null || true; fi
     wait || true
     rm -r -- "$work"
@@ -29,14 +33,16 @@ c++ -fPIC -x c++ - -o "$work/click" $(pkg-config --cflags --libs KWaylandClient 
 #include <KWayland/Client/fakeinput.h>
 #include <KWayland/Client/registry.h>
 #include <QCoreApplication>
+#include <QFile>
 #include <QPointF>
 #include <QThread>
+#include <signal.h>
 #include <wayland-client.h>
 
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     auto display = wl_display_connect(nullptr);
-    if (!display || argc != 4) return 1;
+    if (!display || (argc != 4 && argc != 5)) return 1;
     KWayland::Client::Registry registry;
     registry.create(display);
     registry.setup();
@@ -48,8 +54,24 @@ int main(int argc, char **argv) {
     input->requestPointerMoveAbsolute(QPointF(atoi(argv[1]), atoi(argv[2])));
     wl_display_roundtrip(display);
     QThread::msleep(100);
+    int pid = 0;
+    if (argc == 5 && QString(argv[4]) == "redraw") {
+        // Keep the pointer connected while the client enters the debugger.
+        const auto paused = qEnvironmentVariable("XDG_RUNTIME_DIR") + "/paused";
+        for (int i = 0; i < 1000 && !QFile::exists(paused); ++i) QThread::msleep(10);
+        if (!QFile::exists(paused)) return 1;
+    } else if (argc == 5) {
+        // Queue the click on the first bubble, then resume after expiry.
+        pid = QString(argv[4]).toInt();
+        if (pid <= 1 || kill(pid, SIGSTOP)) return 1;
+    }
     input->requestPointerButtonClick(QString(argv[3]) == "right" ? Qt::RightButton : Qt::LeftButton);
     wl_display_roundtrip(display);
+    if (pid > 1) {
+        QThread::msleep(3200);
+        if (kill(pid, SIGCONT)) return 1;
+        QThread::msleep(300);
+    }
 }
 CPP
 
@@ -60,7 +82,90 @@ for attempt in {1..50}; do
     if wayland-info >/dev/null 2>&1; then break; fi
     sleep .1
 done
-WAYLAND_DEBUG=1 target/debug/pet-desktop --no-layer-shell --scale 1 --no-state \
+cat > "$work/xdg-open" <<'EOF'
+#!/bin/sh
+echo "$1" >> "$XDG_RUNTIME_DIR/opened"
+EOF
+chmod +x "$work/xdg-open"
+
+if [[ ${2:-} == --redraw ]]; then
+    case ${3:-} in
+        popup) args=(--no-layer-shell); pos=(130 45); render=render_desktop_controls ;;
+        layer|dismiss) args=(); pos=(766 381); render=render_desktop ;;
+        *) echo 'Expected --redraw popup, layer or dismiss' >&2; exit 1 ;;
+    esac
+    # Stop on the first draw after dismissal, with A still on screen.
+    cat > "$work/redraw.gdb" <<EOF
+set pagination off
+set confirm off
+set debuginfod enabled off
+set env WAYLAND_DEBUG 1
+break pet_render::Renderer::$render
+commands
+silent
+python
+import gdb, os, time
+if os.path.exists("$work/dismissing") and not os.path.exists("$work/resume"):
+    alerts = str(gdb.parse_and_eval("scene.alerts"))
+    if "First" not in alerts and ("$3" == "dismiss" or "Second" in alerts):
+        open("$work/paused", "w").close()
+        for _ in range(1000):
+            if os.path.exists("$work/resume"):
+                break
+            time.sleep(.01)
+end
+continue
+end
+run
+EOF
+    PATH="$work:$PATH" rust-gdb -nx -q -batch -x "$work/redraw.gdb" \
+        --args target/debug/pet-desktop "${args[@]}" --scale 1 --no-state \
+        --no-sound --listen 127.0.0.1:0 >"$work/app" 2>"$work/protocol" &
+    pet=$!
+    for attempt in {1..100}; do
+        if grep -q 'alert API at' "$work/app"; then break; fi
+        sleep .1
+    done
+    api=$(awk '/alert API at/ {print $NF}' "$work/app")
+    if [[ $3 == dismiss ]]; then
+        asleep='.pet | .asleep and .last_action == "sleep" and .xp == 1'
+        curl -fsS -X POST "$api/v1/interact/sleep" | jq -e "$asleep"
+    fi
+    curl -fsS -H 'Content-Type: application/json' -d '{"title":"First"}' \
+        "$api/v1/alerts" >/dev/null
+    if [[ $3 != dismiss ]]; then
+        curl -fsS -H 'Content-Type: application/json' \
+            -d '{"title":"Second","url":"https://example.invalid/second"}' \
+            "$api/v1/alerts" >/dev/null
+    fi
+    "$work/click" "${pos[@]}" left redraw &
+    pointer=$!
+    sleep .8
+    touch "$work/dismissing"
+    curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
+    wait "$pointer"
+    touch "$work/resume"
+    sleep .6
+    grep -q 'wl_pointer@.*\.button' "$work/protocol"
+    test ! -e "$work/opened"
+    if [[ $3 == dismiss ]]; then
+        curl -fsS "$api/v1/pet" | jq -e "$asleep"
+        # Fresh click at the centre of the resting layer surface.
+        "$work/click" 836 570 left
+        sleep .3
+        curl -fsS "$api/v1/pet" | jq -e \
+            '.pet | .asleep == false and .last_action == "cuddle" and .xp == 3'
+    else
+        curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Second"]'
+        "$work/click" "${pos[@]}" left
+        sleep .3
+        test "$(cat "$work/opened")" = 'https://example.invalid/second'
+    fi
+    curl -fsS "$api/v1/alerts" | jq -e '.alerts == []'
+    exit
+fi
+
+PATH="$work:$PATH" WAYLAND_DEBUG=1 target/debug/pet-desktop --no-layer-shell --scale 1 --state "$work/pet.json" \
     --no-sound --listen 127.0.0.1:0 >"$work/app" 2>"$work/protocol" &
 pet=$!
 
@@ -94,9 +199,32 @@ sleep .3
 curl -fsS "$api/v1/alerts" | jq -e '.alerts == []'
 wait_for_resting_pet
 
+curl -fsS -H 'Content-Type: application/json' -d '{"title":"First","ttl_seconds":3}' \
+    "$api/v1/alerts" >/dev/null
+curl -fsS -H 'Content-Type: application/json' \
+    -d '{"title":"Second","url":"https://example.invalid/second","ttl_seconds":30}' \
+    "$api/v1/alerts" >/dev/null
+sleep .6
+buttons=$(grep -c 'wl_pointer@.*\.button' "$work/protocol")
+"$work/click" 130 45 left "$pet"
+sleep .3
+test "$(grep -c 'wl_pointer@.*\.button' "$work/protocol")" -gt "$buttons"
+test ! -e "$work/opened"
+curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Second"]'
+"$work/click" 130 45 left
+sleep .3
+test "$(cat "$work/opened")" = 'https://example.invalid/second'
+wait_for_resting_pet
+
 "$work/click" 140 126 right
 sleep .4
 "$work/click" 140 107 left
 sleep .3
 curl -fsS "$api/v1/pet" | jq -e '.pet.last_action == "feed"'
 wait_for_resting_pet
+
+# An ordinary service stop should persist even before the first checkpoint.
+kill -TERM "$pet"
+wait "$pet"
+pet=
+jq -e '.last_action == "feed"' "$work/pet.json"

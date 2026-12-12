@@ -14,7 +14,7 @@ pub use alert::{
     MAX_ALERT_TITLE, MAX_ALERT_URL,
 };
 pub use model::{Action, Mood, Pet, Species};
-pub use store::{default_state_path, load_pet, save_pet};
+pub use store::{default_state_path, load_or_recover_pet, load_pet, save_pet};
 pub use time::{format_age, unix_millis};
 
 /// Default loopback address used by the alert HTTP interface.

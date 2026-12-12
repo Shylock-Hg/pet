@@ -98,7 +98,13 @@ curl -s http://127.0.0.1:47831/health
 ```
 
 `petd` prints new alerts and persists the pet while it runs. It is useful for
-testing alert integrations on a server or CI machine.
+testing alert integrations on a server or CI machine. If stdout stalls, the
+daemon buffers up to 32 log lines and drops newer lines until space is
+available. Ringtone cancellation continues while the log writer is blocked.
+Use `--no-state` on either Linux frontend to start a fresh pet without reading
+or writing a save.
+If a save cannot be read, startup stops to protect the file. Invalid JSON is
+moved to a sibling file with a unique `.corrupt-…` suffix before a fresh start.
 
 ## Alert API
 
@@ -180,9 +186,11 @@ Environment variables are shared by the desktop app and daemon:
 | `PET_SOUND` | `1` | set `0` to disable alert chimes |
 | `PET_SOUND_VOLUME` | `0.9` | chime volume, `0.0`–`1.0` |
 | `PET_URL` | `http://127.0.0.1:47831` | `petctl` target |
-| `PET_NO_STATE` | unset | set `1` to disable persistence in `petd` |
+| `PET_NO_STATE` | unset | set `1` to skip loading and saving in `petd` |
 
 Run `pet-desktop --help`, `petd --help`, or `petctl --help` for flags.
+In `petctl`, `--url` and `--token` override their respective environment
+variables independently. An explicit URL still uses `PET_API_TOKEN` if set.
 
 ## Run as a systemd user service
 
@@ -213,6 +221,8 @@ cargo build --release -p pet-desktop -p petctl
 The installer copies the selected binary and `petctl` to `~/.local/bin`, installs
 the unit under `~/.config/systemd/user`, and creates a commented
 `~/.config/pet/pet.env` from [`contrib/pet.env.example`](contrib/pet.env.example).
+When `XDG_CONFIG_HOME` is set, the installer puts both the unit and the
+environment file under that directory and adds a drop-in for the file path.
 It enables and starts the unit; when no display is available, a desktop install
 is only enabled so the next graphical login can start it.
 
@@ -339,6 +349,17 @@ cargo clippy --workspace --all-targets
 cargo test --workspace
 cargo run -p pet-render --example snapshot -- docs/screenshot.png
 ```
+
+Run the daemon smoke test with `cargo build -p petd -p petctl` followed by
+`scripts/test_petd.sh` (requires `jq`). On Linux, `scripts/test_petd_backpressure.py`
+uses Python 3.10+ and an isolated ALSA file sink to test a stalled log reader.
+
+For a virtual KWin session, build `pet-desktop` and run
+`scripts/test_xdg_edge.sh`. The script lists its prerequisites. With
+`rust-gdb`, run it again with `--redraw popup` and `--redraw layer` to queue
+a click during an alert change on each surface. Use `--redraw dismiss` to
+check that a click on the last disappearing bubble leaves a sleeping pet
+undisturbed and a fresh pet click wakes it.
 
 To work offline or after changing the imported animation set, prepare the packs
 once and point the build at them:

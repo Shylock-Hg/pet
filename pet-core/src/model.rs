@@ -210,35 +210,43 @@ impl Pet {
         if elapsed_ms < 1_000 {
             return false;
         }
-        let seconds = (elapsed_ms / 1_000).min(8 * 3_600) as f32;
+        // Advance in the same one-second steps regardless of polling rate.
+        // Skip only time beyond the offline cap, preserving subsecond time
+        // and the wall-clock origin of any new sleep cycle.
+        let seconds = (elapsed_ms / 1_000).min(8 * 3_600);
+        self.last_tick_ms = now_ms - elapsed_ms % 1_000 - seconds * 1_000;
+        for _ in 0..seconds {
+            self.last_tick_ms += 1_000;
+            self.tick_second();
+        }
+        self.recompute_level();
+        true
+    }
+
+    fn tick_second(&mut self) {
         if self.asleep {
-            self.energy += 1.8 * seconds;
-            self.hunger += 0.010 * seconds;
-            self.happiness += 0.004 * seconds;
-            self.cleanliness -= 0.002 * seconds;
+            self.energy += 1.8;
+            self.hunger += 0.010;
+            self.happiness += 0.004;
+            self.cleanliness -= 0.002;
             if self.energy >= 100.0 {
-                self.energy = 100.0;
                 self.asleep = false;
                 self.sleep_since_ms = 0;
             }
         } else {
-            self.energy -= 0.018 * seconds;
-            self.hunger += 0.011 * seconds;
-            self.happiness -= 0.004 * seconds;
-            self.cleanliness -= 0.006 * seconds;
+            self.energy -= 0.018;
+            self.hunger += 0.011;
+            self.happiness -= 0.004;
+            self.cleanliness -= 0.006;
             if self.hunger > 80.0 {
-                self.happiness -= 0.010 * seconds;
+                self.happiness -= 0.010;
             }
             if self.energy <= 0.0 {
-                self.energy = 0.0;
                 self.asleep = true;
-                self.sleep_since_ms = now_ms;
+                self.sleep_since_ms = self.last_tick_ms;
             }
         }
-        self.last_tick_ms = now_ms;
         self.clamp();
-        self.recompute_level();
-        true
     }
 
     pub fn apply(&mut self, action: Action, now_ms: u64) -> bool {
@@ -299,7 +307,6 @@ impl Pet {
         }
         self.last_action = Some(action);
         self.last_action_ms = now_ms;
-        self.last_tick_ms = now_ms;
         self.clamp();
         self.recompute_level();
         true
@@ -407,7 +414,8 @@ mod tests {
         pet.energy = 10.0;
         pet.asleep = true;
         assert!(pet.tick(60_000));
-        assert_eq!(pet.energy, 100.0);
+        // After waking, the remaining seconds consume energy again.
+        assert!(pet.energy > 99.0 && pet.energy < 100.0);
         assert!(!pet.asleep);
     }
 
@@ -417,12 +425,12 @@ mod tests {
         pet.energy = 0.1;
         assert!(pet.tick(10_000));
         assert!(pet.asleep);
-        assert_eq!(pet.energy, 0.0);
-        assert_eq!(pet.sleep_since_ms, 10_000);
+        assert!((pet.energy - 7.2).abs() < 0.001);
+        assert_eq!(pet.sleep_since_ms, 6_000);
 
         // Further ticks must not move the animation's loop origin.
         assert!(pet.tick(20_000));
-        assert_eq!(pet.sleep_since_ms, 10_000);
+        assert_eq!(pet.sleep_since_ms, 6_000);
 
         assert!(pet.tick(120_000));
         assert!(!pet.asleep);
@@ -430,16 +438,49 @@ mod tests {
     }
 
     #[test]
+    fn tick_carries_remainders_through_polls_and_actions() {
+        let mut regular = Pet::new("Mochi", 0);
+        let mut irregular = regular.clone();
+        for t in (1_000..=60_000).step_by(1_000) {
+            regular.tick(t);
+        }
+        for t in (1_500..=60_000).step_by(1_500) {
+            irregular.tick(t);
+        }
+        assert_eq!(irregular.energy, regular.energy);
+        assert_eq!(irregular.hunger, regular.hunger);
+        irregular.apply(Action::Cuddle, 60_750);
+        assert!(irregular.tick(61_000));
+        assert_eq!(irregular.last_tick_ms, 61_000);
+    }
+
+    #[test]
+    fn offline_tick_matches_regular_ticks_through_sleep_and_wake() {
+        let mut regular = Pet::new("Mochi", 0);
+        regular.apply(Action::Sleep, 0);
+        let mut offline = regular.clone();
+        for t in (1_000..=8 * 3_600_000).step_by(1_000) {
+            regular.tick(t);
+        }
+        offline.tick(8 * 3_600_000);
+        assert_eq!(
+            serde_json::to_value(offline).unwrap(),
+            serde_json::to_value(regular).unwrap()
+        );
+    }
+
+    #[test]
     fn offline_tick_is_capped() {
         let mut pet = Pet::new("Mochi", 0);
-        pet.tick(365 * 24 * 3_600_000);
-        assert!(pet.hunger <= 100.0);
-        assert!(pet.happiness >= 0.0);
-        assert!(pet.energy <= 100.0);
-        assert!(pet.cleanliness >= 0.0);
-        // A very long absence eventually makes the pet nap instead of
-        // underflowing its energy.
-        assert!(pet.asleep);
+        let mut capped = pet.clone();
+        capped.tick(8 * 3_600_000);
+        let year = 365 * 24 * 3_600_000;
+        pet.tick(year + 500);
+        assert_eq!(pet.last_tick_ms, year);
+        assert_eq!(pet.energy, capped.energy);
+        assert_eq!(pet.asleep, capped.asleep);
+        assert_eq!(pet.happiness, capped.happiness);
+        assert!(pet.tick(year + 1_000));
     }
 
     #[test]

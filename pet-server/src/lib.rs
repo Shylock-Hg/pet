@@ -15,22 +15,26 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+// Enough for a full queue of starts and a bulk dismissal.
+const NOTIFICATION_BACKLOG: usize = 64;
 
 /// Optional callback invoked after a new alert has been queued.
 ///
-/// The callback runs on the HTTP request thread, so frontends should hand off
-/// slow work (such as playing a sound) to a background thread.
+/// Notifications run in queue order on a worker, outside the state lock.
+/// Keep callbacks short and avoid submitting alert changes from a callback.
+/// A full worker queue applies backpressure to alert changes.
 pub type AlertNotifier = Arc<dyn Fn(&Alert) + Send + Sync + 'static>;
 
 /// Shared state used by every frontend and the HTTP thread.
 pub struct Service {
     inner: Mutex<Inner>,
+    notifications: Mutex<Notifications>,
     started_at_ms: u64,
     notifier: Option<AlertNotifier>,
     dismiss_notifier: Option<AlertNotifier>,
@@ -52,6 +56,40 @@ impl std::fmt::Debug for Service {
 struct Inner {
     pet: Pet,
     alerts: AlertCenter,
+}
+
+#[derive(Default)]
+struct Notifications {
+    sender: Option<mpsc::SyncSender<(AlertNotifier, Alert)>>,
+}
+
+impl Notifications {
+    fn notify(&mut self, callback: &Option<AlertNotifier>, alert: &Alert) {
+        let Some(callback) = callback else { return };
+        if self.sender.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<(AlertNotifier, Alert)>(NOTIFICATION_BACKLOG);
+            if let Err(error) = thread::Builder::new()
+                .name("pet-notifications".into())
+                .spawn(move || {
+                    for (callback, alert) in rx {
+                        callback(&alert);
+                    }
+                })
+            {
+                eprintln!("pet-server: could not start notification worker: {error}");
+                return;
+            }
+            self.sender = Some(tx);
+        }
+        if self
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.send((Arc::clone(callback), alert.clone())).is_err())
+        {
+            eprintln!("pet-server: notification worker stopped");
+            self.sender = None;
+        }
+    }
 }
 
 /// Serialisable state returned by `GET /v1/state`.
@@ -78,6 +116,7 @@ impl Service {
                 pet,
                 alerts: AlertCenter::new(),
             }),
+            notifications: Mutex::default(),
             started_at_ms: unix_millis(),
             notifier: None,
             dismiss_notifier: None,
@@ -100,12 +139,6 @@ impl Service {
     ) -> Self {
         self.dismiss_notifier = Some(Arc::new(notifier));
         self
-    }
-
-    fn notify_dismissed(&self, alert: &Alert) {
-        if let Some(notifier) = &self.dismiss_notifier {
-            notifier(alert);
-        }
     }
 
     pub fn default_pet() -> Self {
@@ -140,54 +173,61 @@ impl Service {
         self.pet(now_ms)
     }
 
+    // Serialize each alert change with its notifications, so cancellation
+    // cannot overtake start. Release the state lock before a bounded send
+    // so even a busy worker can still read state and the pet can keep ticking.
+    fn alert_change(&self) -> (MutexGuard<'_, Notifications>, MutexGuard<'_, Inner>) {
+        let notifications = self
+            .notifications
+            .lock()
+            .expect("notification mutex poisoned");
+        let inner = self.inner.lock().expect("pet state mutex poisoned");
+        (notifications, inner)
+    }
+
     pub fn push_alert(&self, request: AlertRequest, now_ms: u64) -> Result<Alert, AlertError> {
-        let alert = {
-            let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-            inner.pet.tick(now_ms);
-            inner.alerts.push(request, now_ms)?
-        };
-        if let Some(notifier) = &self.notifier {
-            notifier(&alert);
-        }
+        let (mut notifications, mut inner) = self.alert_change();
+        inner.pet.tick(now_ms);
+        let alert = inner.alerts.push(request, now_ms)?;
+        drop(inner);
+        notifications.notify(&self.notifier, &alert);
         Ok(alert)
     }
 
     pub fn dismiss_alert(&self, id: &str, now_ms: u64) -> bool {
-        let alert = {
-            let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-            inner.alerts.dismiss_one(id, now_ms)
-        };
-        if let Some(alert) = &alert {
-            self.notify_dismissed(alert);
-        }
-        alert.is_some()
+        self.dismiss_active(id, now_ms).is_some()
+    }
+
+    /// Return the exact alert the user saw, or nothing if it has gone away.
+    pub fn dismiss_active(&self, id: &str, now_ms: u64) -> Option<Alert> {
+        let (mut notifications, mut inner) = self.alert_change();
+        let alert = inner.alerts.dismiss_one(id, now_ms)?;
+        drop(inner);
+        notifications.notify(&self.dismiss_notifier, &alert);
+        Some(alert)
     }
 
     pub fn dismiss_oldest(&self, now_ms: u64) -> Option<Alert> {
-        let alert = {
-            let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-            inner.alerts.dismiss_oldest(now_ms)
-        };
-        if let Some(alert) = &alert {
-            self.notify_dismissed(alert);
-        }
-        alert
+        let (mut notifications, mut inner) = self.alert_change();
+        let alert = inner.alerts.dismiss_oldest(now_ms)?;
+        drop(inner);
+        notifications.notify(&self.dismiss_notifier, &alert);
+        Some(alert)
     }
 
     pub fn clear_alerts(&self, now_ms: u64) -> usize {
-        let alerts = {
-            let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-            inner.alerts.take_all(now_ms)
-        };
+        let (mut notifications, mut inner) = self.alert_change();
+        let alerts = inner.alerts.take_all(now_ms);
+        drop(inner);
         for alert in &alerts {
-            self.notify_dismissed(alert);
+            notifications.notify(&self.dismiss_notifier, alert);
         }
         alerts.len()
     }
 
     pub fn alert_history(&self, now_ms: u64) -> Vec<Alert> {
         let mut inner = self.inner.lock().expect("pet state mutex poisoned");
-        let _ = inner.alerts.active(now_ms);
+        inner.alerts.prune(now_ms);
         inner.alerts.history().to_vec()
     }
 
@@ -807,28 +847,109 @@ mod tests {
     }
 
     #[test]
-    fn notifier_runs_for_new_alerts() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let callback_seen = Arc::clone(&seen);
-        let service = Arc::new(
-            Service::new(Pet::new("Test", unix_millis()))
-                .with_notifier(move |alert| callback_seen.lock().unwrap().push(alert.id.clone())),
-        );
+    fn notification_worker_orders_dismissal_after_a_delayed_start() {
+        let (send, events) = mpsc::channel();
+        let start = send.clone();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let worker_gate = Arc::clone(&gate);
+        let service = Service::default_pet()
+            .with_notifier(move |alert| {
+                worker_gate.wait();
+                start.send(("start", alert.id.clone())).unwrap();
+            })
+            .with_dismiss_notifier(move |alert| {
+                send.send(("cancel", alert.id.clone())).unwrap();
+            });
         let alert = service
-            .push_alert(AlertRequest::info("Build", "done"), unix_millis())
+            .push_alert(AlertRequest::info("Build", "done"), 0)
             .unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![alert.id]);
+        // The worker is blocked, but other requests must still be served.
+        assert!(service.dismiss_alert(&alert.id, 1));
+        gate.wait();
+        for event in ["start", "cancel"] {
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(2)).unwrap(),
+                (event, alert.id.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn full_notification_queue_preserves_cancellation_and_releases_state() {
+        let (entered, started) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let paused = Mutex::new(paused);
+        let (send, cancelled) = mpsc::channel();
+        let timeout = Duration::from_secs(2);
+        let service = Arc::new(
+            Service::default_pet()
+                .with_notifier(move |alert| {
+                    if alert.title == "Pause" {
+                        entered.send(()).unwrap();
+                        paused.lock().unwrap().recv_timeout(timeout).unwrap();
+                    }
+                })
+                .with_dismiss_notifier(move |alert| send.send(alert.id.clone()).unwrap()),
+        );
+        let push = |title| {
+            service
+                .push_alert(AlertRequest::info(title, ""), 0)
+                .unwrap()
+        };
+        push("Pause");
+        started.recv_timeout(timeout).unwrap();
+        for _ in 1..NOTIFICATION_BACKLOG {
+            push("Queued");
+        }
+        let last = push("Last");
+        let id = last.id.clone();
+        let dismiss = Arc::clone(&service);
+        let request = thread::spawn(move || dismiss.dismiss_alert(&id, 1));
+
+        // The dismissal is visible while its notification waits for room.
+        let deadline = std::time::Instant::now() + timeout;
+        while service.snapshot(1).alerts.iter().any(|a| a.title == "Last") {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(!request.is_finished());
+        resume.send(()).unwrap();
+        assert!(request.join().unwrap());
+        assert_eq!(cancelled.recv_timeout(timeout).unwrap(), last.id);
+    }
+
+    #[test]
+    fn stale_click_does_not_dismiss_the_next_alert() {
+        let service = Service::default_pet();
+        let first = service
+            .push_alert(AlertRequest::info("first", ""), 0)
+            .unwrap();
+        let second = service
+            .push_alert(
+                AlertRequest {
+                    url: Some("https://example.com/second".into()),
+                    ..AlertRequest::info("second", "")
+                },
+                10_000,
+            )
+            .unwrap();
+        assert!(service
+            .dismiss_active(&first.id, first.expires_at_ms)
+            .is_none());
+        let clicked = service
+            .dismiss_active(&second.id, first.expires_at_ms)
+            .unwrap();
+        assert_eq!(clicked.url, second.url);
+        assert!(service
+            .dismiss_active(&second.id, first.expires_at_ms)
+            .is_none());
     }
 
     #[test]
     fn dismiss_notifier_runs_for_single_and_bulk_confirmations() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let callback_seen = Arc::clone(&seen);
-        let service = Arc::new(
-            Service::new(Pet::new("Test", unix_millis())).with_dismiss_notifier(move |alert| {
-                callback_seen.lock().unwrap().push(alert.id.clone())
-            }),
-        );
+        let (send, events) = mpsc::channel();
+        let service = Service::default_pet()
+            .with_dismiss_notifier(move |alert| send.send(alert.id.clone()).unwrap());
 
         let first = service
             .push_alert(AlertRequest::info("one", "a"), unix_millis())
@@ -846,10 +967,9 @@ mod tests {
             .push_alert(AlertRequest::info("four", "d"), unix_millis())
             .unwrap();
         assert_eq!(service.clear_alerts(unix_millis()), 2);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![first.id, second.id, third.id, fourth.id]
-        );
+        for id in [first.id, second.id, third.id, fourth.id] {
+            assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), id);
+        }
     }
 
     #[test]

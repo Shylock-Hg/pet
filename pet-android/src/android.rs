@@ -1,16 +1,17 @@
+use crate::alert_input::AlertInput;
 use android_activity::input::{InputEvent, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use ndk::native_window::NativeWindow;
 use pet_audio::{Notifier, SoundConfig};
-use pet_core::{load_pet, save_pet, unix_millis, Action, Pet};
+use pet_core::{load_or_recover_pet, save_pet, unix_millis, Action, Pet};
 use pet_render::{Frame, Renderer, Scene, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use pet_server::{spawn, ServerHandle, ServerOptions, Service};
 use raw_window_handle::{
     AndroidDisplayHandle, DisplayHandle, HandleError, HasDisplayHandle, RawDisplayHandle,
 };
+use rustix::time::{clock_gettime, ClockId};
 use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,6 +74,7 @@ struct RenderSurface {
     _context: Context<AndroidDisplay>,
     surface: Surface<AndroidDisplay, NativeWindow>,
     renderer: Renderer,
+    alert_input: AlertInput,
     background: Vec<u32>,
     width: u32,
     height: u32,
@@ -112,14 +114,16 @@ fn android_main(app: AndroidApp) {
     log::info!("pet-android starting");
 
     let now = unix_millis();
-    let state_path = app
-        .internal_data_path()
-        .map(|path| path.join("pet.json"))
-        .or_else(|| Some(PathBuf::from("/data/local/tmp/pet.json")));
-    let mut pet = state_path
-        .as_ref()
-        .and_then(|path| load_pet(path).ok().flatten())
-        .unwrap_or_else(|| Pet::new("Mochi", now));
+    let mut state_path = app.internal_data_path().map(|path| path.join("pet.json"));
+    let mut pet = match state_path.as_deref().map(load_or_recover_pet).transpose() {
+        Ok(saved) => saved.flatten(),
+        Err(error) => {
+            log::warn!("could not load pet, disabling persistence: {error}");
+            state_path = None;
+            None
+        }
+    }
+    .unwrap_or_else(|| Pet::default_at(now));
     pet.tick(now);
     let notifier = Arc::new(Notifier::new(SoundConfig::from_env()));
     let ring_notifier = Arc::clone(&notifier);
@@ -203,31 +207,37 @@ fn android_main(app: AndroidApp) {
                         if motion.action() != MotionAction::Down {
                             return InputStatus::Handled;
                         }
+                        let Some(display) = display.as_ref() else {
+                            return InputStatus::Handled;
+                        };
+                        if !display.alert_input.accepts(motion.event_time()) {
+                            return InputStatus::Handled;
+                        }
                         let pointer = motion.pointer_at_index(motion.pointer_index());
                         let now = unix_millis();
-                        let state = service.snapshot(now);
-                        let alert = state.alerts.first();
-                        let x = pointer.x();
-                        let y = pointer.y();
-                        let in_bubble = alert.is_some_and(|alert| {
-                            display.as_ref().is_some_and(|display| {
-                                let scale = display.renderer.scale();
-                                let lx = (x - display.origin_x as f32) / scale;
-                                let ly = (y - display.origin_y as f32) / scale;
-                                display.renderer.alert_hit(alert, lx, ly)
-                            })
-                        });
-                        if in_bubble {
-                            if let Some(url) = alert.and_then(|alert| alert.url.as_deref()) {
-                                open_url(&app_for_links, url);
+                        let scale = display.renderer.scale();
+                        let x = (pointer.x() - display.origin_x as f32) / scale;
+                        let y = (pointer.y() - display.origin_y as f32) / scale;
+                        let target = display
+                            .alert_input
+                            .target
+                            .as_ref()
+                            .filter(|target| target.contains(x, y));
+                        if let Some(target) = target {
+                            if let Some(alert) = service.dismiss_active(&target.id, now) {
+                                if let Some(url) = alert.url.as_deref() {
+                                    open_url(&app_for_links, url);
+                                }
                             }
-                            service.dismiss_oldest(now);
-                        } else if now.saturating_sub(last_tap) < 380 {
-                            service.interact(Action::Feed, now);
                         } else {
-                            service.interact(Action::Cuddle, now);
+                            let action = if now.saturating_sub(last_tap) < 380 {
+                                Action::Feed
+                            } else {
+                                Action::Cuddle
+                            };
+                            service.interact(action, now);
+                            last_tap = now;
                         }
-                        last_tap = now;
                         dirty = true;
                         InputStatus::Handled
                     });
@@ -291,6 +301,7 @@ impl RenderSurface {
             _context: context,
             surface,
             renderer,
+            alert_input: AlertInput::default(),
             background,
             width: window_width,
             height: window_height,
@@ -301,11 +312,12 @@ impl RenderSurface {
 
     fn present(&mut self, service: &Service, now_ms: u64) -> Result<(), String> {
         let state = service.snapshot(now_ms);
-        let frame = self.renderer.render(&Scene {
+        let scene = Scene {
             pet: &state.pet,
             alerts: &state.alerts,
             now_ms,
-        });
+        };
+        let frame = self.renderer.render(&scene);
         let mut buffer = self
             .surface
             .buffer_mut()
@@ -324,7 +336,14 @@ impl RenderSurface {
             width,
             height,
         );
-        buffer.present().map_err(|error| error.to_string())
+        buffer.present().map_err(|error| error.to_string())?;
+        // MotionEvent.event_time() uses the monotonic clock in nanoseconds.
+        let now = clock_gettime(ClockId::Monotonic);
+        self.alert_input.posted(
+            self.renderer.alert_target(&scene),
+            now.tv_sec * 1_000_000_000 + now.tv_nsec,
+        );
+        Ok(())
     }
 }
 

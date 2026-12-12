@@ -206,12 +206,13 @@ impl Notifier {
             state.last_ring = Some(now);
         }
 
-        let samples = synthesize(severity, self.config.volume);
+        let volume = self.config.volume;
         let state = Arc::clone(&self.state);
         let thread_key = key.clone();
         let spawn = thread::Builder::new()
             .name("pet-alert-ring".into())
             .spawn(move || {
+                let samples = synthesize(severity, volume);
                 play_ring(&samples, &stop);
                 let mut state = state
                     .lock()

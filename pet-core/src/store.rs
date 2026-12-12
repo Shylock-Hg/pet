@@ -30,6 +30,25 @@ pub fn load_pet(path: impl AsRef<Path>) -> io::Result<Option<Pet>> {
     }
 }
 
+/// Open a save for a frontend that will write back to the same path.
+/// Only a missing or successfully backed-up save may be replaced.
+pub fn load_or_recover_pet(path: &Path) -> io::Result<Option<Pet>> {
+    match load_pet(path) {
+        Err(error) if error.get_ref().is_some_and(|e| e.is::<serde_json::Error>()) => {
+            let mut backup = path.as_os_str().to_owned();
+            backup.push(format!(".corrupt-{}", uuid::Uuid::new_v4()));
+            let backup = PathBuf::from(backup);
+            fs::rename(path, &backup)?;
+            eprintln!(
+                "pet: invalid state ({error}), moved to {}",
+                backup.display()
+            );
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
 pub fn save_pet(path: impl AsRef<Path>, pet: &Pet) -> io::Result<()> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
@@ -62,6 +81,29 @@ mod tests {
         assert_eq!(loaded.name, "Mochi");
         assert_eq!(loaded.xp, pet.xp);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_preserves_invalid_data_and_propagates_io_errors() {
+        let dir = std::env::temp_dir().join(format!("pet-recovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        assert!(load_or_recover_pet(&dir).is_err());
+        let path = dir.join("pet.json");
+        assert!(load_or_recover_pet(&path).unwrap().is_none());
+        for bytes in ["{", "bad"] {
+            fs::write(&path, bytes).unwrap();
+            assert!(load_or_recover_pet(&path).unwrap().is_none());
+            assert!(!path.exists());
+        }
+        let mut backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        backups.sort();
+        assert_eq!(backups, ["bad", "{"]);
+        save_pet(&path, &Pet::new("Saved", 0)).unwrap();
+        assert_eq!(load_or_recover_pet(&path).unwrap().unwrap().name, "Saved");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -191,11 +191,10 @@ impl AlertCenter {
 
     pub fn push(&mut self, request: AlertRequest, now_ms: u64) -> Result<Alert, AlertError> {
         let alert = request.into_alert(now_ms)?;
+        self.prune(now_ms);
         if self.queued.len() >= MAX_QUEUED_ALERTS {
-            if let Some(oldest) = self.queued.first().cloned() {
-                self.queued.remove(0);
-                self.remember(oldest);
-            }
+            let oldest = self.queued.remove(0);
+            self.remember(oldest);
         }
         self.queued.push(alert.clone());
         Ok(alert)
@@ -204,20 +203,19 @@ impl AlertCenter {
     /// Return every non-expired, non-dismissed alert, oldest first.  Expired
     /// alerts are moved into history as a side effect.
     pub fn active(&mut self, now_ms: u64) -> Vec<Alert> {
-        let mut expired = Vec::new();
-        let mut active = Vec::with_capacity(self.queued.len());
-        for alert in self.queued.drain(..) {
-            if alert.is_active(now_ms) {
-                active.push(alert);
-            } else {
-                expired.push(alert);
-            }
-        }
-        self.queued = active.clone();
+        self.prune(now_ms);
+        self.queued.clone()
+    }
+
+    /// Expiry is independent of reads and never counts as a confirmation.
+    pub fn prune(&mut self, now_ms: u64) {
+        let expired: Vec<_> = self
+            .queued
+            .extract_if(.., |alert| !alert.is_active(now_ms))
+            .collect();
         for alert in expired {
             self.remember(alert);
         }
-        active
     }
 
     pub fn dismiss(&mut self, id: &str, now_ms: u64) -> bool {
@@ -226,6 +224,7 @@ impl AlertCenter {
 
     /// Dismiss one alert and return it, so callers can stop its ringtone.
     pub fn dismiss_one(&mut self, id: &str, now_ms: u64) -> Option<Alert> {
+        self.prune(now_ms);
         if let Some(index) = self.queued.iter().position(|alert| alert.id == id) {
             let mut alert = self.queued.remove(index);
             alert.dismissed_at_ms = Some(now_ms);
@@ -237,6 +236,7 @@ impl AlertCenter {
     }
 
     pub fn dismiss_oldest(&mut self, now_ms: u64) -> Option<Alert> {
+        self.prune(now_ms);
         if self.queued.is_empty() {
             return None;
         }
@@ -253,6 +253,7 @@ impl AlertCenter {
     /// Dismiss every queued alert and return them, so callers can stop their
     /// ringtones.
     pub fn take_all(&mut self, now_ms: u64) -> Vec<Alert> {
+        self.prune(now_ms);
         let drained = std::mem::take(&mut self.queued);
         let mut dismissed = Vec::with_capacity(drained.len());
         for mut alert in drained {
@@ -398,6 +399,47 @@ mod tests {
         assert_eq!(active[0].id, second.id);
         assert_eq!(center.active(30_000).len(), 0);
         assert_eq!(center.history().len(), 2);
+    }
+
+    #[test]
+    fn dismissals_skip_expired_entries_without_a_prior_read() {
+        let mut center = AlertCenter::new();
+        let short = center
+            .push(
+                AlertRequest {
+                    ttl_seconds: Some(1),
+                    ..AlertRequest::info("short", "")
+                },
+                0,
+            )
+            .unwrap();
+        let live = center.push(AlertRequest::info("live", ""), 1).unwrap();
+        let mut by_id = center.clone();
+        assert!(by_id.dismiss_one(&short.id, 1_000).is_none());
+        assert_eq!(center.clone().clear(1_000), 1);
+        assert_eq!(center.dismiss_oldest(1_000).unwrap().id, live.id);
+        assert_eq!(center.history()[0].dismissed_at_ms, None);
+        assert_eq!(center.history()[1].dismissed_at_ms, Some(1_000));
+    }
+
+    #[test]
+    fn expired_entries_never_evict_live_alerts() {
+        let mut center = AlertCenter::new();
+        let live = center.push(AlertRequest::info("live", ""), 0).unwrap();
+        for _ in 1..MAX_QUEUED_ALERTS {
+            center
+                .push(
+                    AlertRequest {
+                        ttl_seconds: Some(1),
+                        ..AlertRequest::info("short", "")
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+        center.push(AlertRequest::info("new", ""), 1_001).unwrap();
+        assert_eq!(center.queued_count(), 2);
+        assert_eq!(center.active(1_001)[0].id, live.id);
     }
 
     #[test]

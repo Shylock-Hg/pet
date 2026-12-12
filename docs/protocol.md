@@ -145,7 +145,9 @@ DELETE /v1/alerts             # all alerts
 ```
 
 A successful single dismissal returns `{ "ok": true, "dismissed": "<id>" }`.
-Unknown ids return `404`; clearing returns the number dismissed.
+Unknown, expired and previously dismissed IDs return `404`. Clearing counts
+only active alerts. Expired alerts enter history with `dismissed_at_ms` set to
+`null`, even if no client has read the queue since they expired.
 
 ## Interacting with the pet
 

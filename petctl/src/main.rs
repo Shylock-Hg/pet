@@ -12,7 +12,8 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut client = Client::default_local();
+    let mut url = None;
+    let mut token = None;
 
     // Global options may appear before the command.
     let mut index = 0;
@@ -22,14 +23,14 @@ fn run() -> Result<(), String> {
                 if index + 1 >= args.len() {
                     return Err("--url needs a value".into());
                 }
-                client = Client::new(args.remove(index + 1));
+                url = Some(args.remove(index + 1));
                 args.remove(index);
             }
             "--token" | "-t" => {
                 if index + 1 >= args.len() {
                     return Err("--token needs a value".into());
                 }
-                client = client.with_token(args.remove(index + 1));
+                token = Some(args.remove(index + 1));
                 args.remove(index);
             }
             "--help" | "-h" => {
@@ -40,6 +41,7 @@ fn run() -> Result<(), String> {
         }
     }
 
+    let client = Client::from_options(url, token);
     let command = args.first().map(String::as_str).unwrap_or("help");
     let rest = &args[args.len().min(1)..];
     match command {

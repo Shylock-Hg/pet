@@ -23,4 +23,5 @@ android_logger = "0.15"
 jni = "0.22"
 ndk = "0.9"
 raw-window-handle = "0.6"
+rustix = { version = "1", features = ["time"] }
 softbuffer = { version = "0.4", default-features = false }

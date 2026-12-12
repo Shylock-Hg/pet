@@ -37,9 +37,10 @@
 daemon all drive the same model. This is what keeps the pet's behaviour
 consistent and makes the model easy to unit-test without a display server.
 
-The model is time-driven rather than frame-driven: `Pet::tick(now_ms)` applies
-elapsed-time changes and caps offline time at eight hours. Rendering only reads
-a snapshot, so animation speed does not change the simulation.
+`Pet::tick(now_ms)` advances the simulation in one-second steps and keeps
+fractional seconds for the next call. Sleep and wake transitions occur at
+the same simulated times across different polling rates. Offline catch-up
+is capped at eight hours.
 
 ### Shared software renderer
 
@@ -116,13 +117,19 @@ also talk to a small proxy if needed.
 
 ### Alert sounds
 
-`pet-audio` synthesises a mono PCM chime in Rust; no sound assets need to
-be installed. `Service::with_notifier` invokes a callback after a validated alert
-is queued, and each frontend hands that alert to `Notifier::ring_alert`. The
-notifier repeats the chime for up to 30 seconds until `Service` reports the alert
-as dismissed, then fires `with_dismiss_notifier` so playback stops early. It
-throttles bursts and plays on a background thread, so neither the Wayland event
-loop nor the HTTP request thread waits for audio.
+`pet-audio` synthesises a mono PCM chime in Rust. The service serializes
+alert changes with their notifications so a dismissal cannot overtake its
+start event. One worker runs the callbacks in order. Its queue holds up to
+64 events. If it fills, alert changes wait for space after releasing the
+pet state lock. Callbacks should return promptly and avoid changing alerts.
+
+`petd` passes formatted log lines to a separate stdout writer without waiting.
+When 32 lines are pending, the daemon drops the newest log line and keeps
+the older ones in order. On exit it allows up to 250 ms for the writer to
+finish. A slow log reader cannot hold up ringtone starts or cancellations.
+
+`Notifier::ring_alert` throttles bursts and starts a playback thread that
+repeats the chime for up to 30 seconds or until confirmation.
 
 Linux playback uses the `alsa` crate to write PCM to the system ALSA library;
 no player executable is spawned. Android opens an AAudio output stream directly
@@ -134,7 +141,26 @@ which is useful for headless deployments without an audio server.
 Alerts may carry an optional `url`. The core validates that it is an absolute
 `http://` or `https://` URL, so frontends never hand arbitrary schemes to the
 desktop or platform URL handler. `pet-render` exposes the rendered bubble
-bounds, draws the link row, and uses the same geometry for pointer hit-testing.
+bounds and caches the current alert's wrapped text at the renderer's scale.
+Each frontend tracks the alert ID and animated bounds. A click dismisses
+that ID atomically and opens the URL from the returned alert. If the alert
+has gone away the click is ignored.
+
+Both frontends accept pet clicks at startup when there is no alert. Once
+a bubble appears, they guard each alert change, including the return to
+an empty queue. A click on a disappearing bubble cannot become a pet click.
+
+Wayland waits for `wp_presentation` feedback on the layer surface or the
+controls popup and then drains pending input with a display sync. Discarded
+buffers and feedback for previous targets cannot enable clicks. Without
+that protocol the client waits for two frame callbacks on the same surface
+before the sync. Removing a surface invalidates its outstanding callbacks.
+
+Android's native window queues buffers without providing presentation
+feedback through `softbuffer`. The app waits for two successive posts with
+the same alert ID or two without a bubble. It records the monotonic time
+of the second post and ignores touches at or before that time. Later
+animation frames keep the original cutoff.
 
 The Wayland frontend dismisses the alert immediately and tries `xdg-open`,
 `gio open`, then `sensible-browser` on a worker thread. It tries the next
@@ -148,10 +174,12 @@ behaviour.
 
 State is one JSON file. Writes go to a temporary sibling and are atomically
 renamed, so a crash cannot leave a half-written pet. `petd` saves every five
-seconds and on Ctrl-C; the desktop app saves every 30 seconds and on exit.
-Android uses its internal data directory and saves on lifecycle events. A missing
-state file starts a fresh pet; a corrupt one is reported and replaced with a
-fresh pet rather than preventing startup.
+seconds and the desktop app every 30 seconds. Both save on exit, including
+SIGINT and SIGTERM. The desktop also saves on Wayland dispatch errors.
+Android uses its internal data directory and saves on lifecycle events.
+A missing file starts a fresh pet. Invalid saves are moved to a unique
+`.corrupt-…` sibling before resetting. On read or backup failure Linux
+startup stops and Android runs with persistence disabled.
 
 ### Android
 

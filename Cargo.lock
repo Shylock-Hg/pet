@@ -706,6 +706,7 @@ dependencies = [
  "pet-render",
  "pet-server",
  "raw-window-handle",
+ "rustix",
  "softbuffer",
 ]
 
@@ -742,6 +743,7 @@ dependencies = [
 name = "pet-desktop"
 version = "0.1.0"
 dependencies = [
+ "ctrlc",
  "pet-audio",
  "pet-core",
  "pet-render",
@@ -778,6 +780,7 @@ version = "0.1.0"
 dependencies = [
  "pet-client",
  "pet-core",
+ "pet-server",
  "serde_json",
 ]
 

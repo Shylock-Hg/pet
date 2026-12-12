@@ -1,13 +1,15 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
+mod alert_input;
 mod drag;
 mod links;
 
+use alert_input::AlertInput;
 use drag::DragState;
 use pet_audio::{Notifier, SoundConfig};
 use pet_core::{
-    default_state_path, load_pet, save_pet, unix_millis, Action, Pet, Species, DEFAULT_LISTEN_ADDR,
-    DEFAULT_PET_NAME,
+    default_state_path, load_or_recover_pet, save_pet, unix_millis, Action, Pet, Species,
+    DEFAULT_LISTEN_ADDR, DEFAULT_PET_NAME,
 };
 use pet_render::{Frame, Menu, Renderer, Scene};
 use pet_server::{spawn, ServerOptions, Service};
@@ -48,6 +50,7 @@ use smithay_client_toolkit::{
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -177,24 +180,14 @@ fn main() {
 fn run() -> Result<(), String> {
     let options = parse_args()?;
     let now = unix_millis();
-    let pet = if options.persist {
-        match load_pet(&options.state_file) {
-            Ok(Some(mut pet)) => {
-                pet.tick(now);
-                pet
-            }
-            Ok(None) => Pet::new(options.name.clone(), now).with_species(options.species),
-            Err(error) => {
-                eprintln!(
-                    "pet-desktop: could not read {} ({error}); starting fresh",
-                    options.state_file.display()
-                );
-                Pet::new(options.name.clone(), now).with_species(options.species)
-            }
-        }
+    let mut pet = if options.persist {
+        load_or_recover_pet(&options.state_file)
+            .map_err(|error| format!("could not load {}: {error}", options.state_file.display()))?
     } else {
-        Pet::new(options.name.clone(), now).with_species(options.species)
-    };
+        None
+    }
+    .unwrap_or_else(|| Pet::new(options.name.clone(), now).with_species(options.species));
+    pet.tick(now);
 
     let mut sound_config = SoundConfig::from_env();
     sound_config.enabled &= options.sound;
@@ -206,6 +199,10 @@ fn run() -> Result<(), String> {
             .with_notifier(move |alert| ring_notifier.ring_alert(alert))
             .with_dismiss_notifier(move |alert| confirm_notifier.confirm(&alert.id)),
     );
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&stopping);
+    ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed))
+        .map_err(|error| format!("could not install shutdown handler: {error}"))?;
     let server = if options.no_http {
         None
     } else {
@@ -247,10 +244,13 @@ fn run() -> Result<(), String> {
     )?;
     let mut last_render = 0u64;
     let mut last_save = now;
-    while !app.exit {
-        event_loop
-            .dispatch(Duration::from_millis(16), &mut app)
-            .map_err(|error| format!("Wayland event loop failed: {error}"))?;
+    let result = loop {
+        if app.exit || stopping.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        if let Err(error) = event_loop.dispatch(Duration::from_millis(16), &mut app) {
+            break Err(format!("Wayland event loop failed: {error}"));
+        }
         // Put the pet back after a suspend/resume or monitor hotplug closed
         // its layer surface, as soon as an output is available again.
         app.recreate_layer_surface(&qh);
@@ -267,12 +267,10 @@ fn run() -> Result<(), String> {
             app.needs_draw = false;
             last_render = now;
         }
-    }
+    };
+    drop(server);
     app.save();
-    if let Some(server) = server {
-        server.shutdown();
-    }
-    Ok(())
+    result
 }
 
 enum Shell {
@@ -371,6 +369,7 @@ struct App {
     renderer: Renderer,
     service: Arc<Service>,
     controls: Option<Controls>,
+    alert_input: AlertInput,
     shell: Shell,
     surface_size: (u32, u32),
     input_rects: Option<Vec<InputRect>>,
@@ -468,6 +467,7 @@ impl App {
             renderer,
             service,
             controls: None,
+            alert_input: AlertInput::new(globals, qh),
             shell,
             surface_size: pet_size,
             input_rects: None,
@@ -636,6 +636,7 @@ impl App {
         let size = self.renderer.desktop_pet_size();
         let layer = create_layer_surface(&self.compositor, layer_shell, qh, size, margin);
         self.shell = Shell::Layer(layer);
+        self.alert_input.surface_removed();
         self.surface_size = size;
         self.input_rects = None;
         self.recreate_pending = false;
@@ -711,10 +712,15 @@ impl App {
             self.surface_size = size;
         }
         surface.frame(qh, FrameCallbackData(surface.clone()));
+        if matches!(self.shell, Shell::Layer(_)) {
+            self.alert_input
+                .submit(self.renderer.alert_target(&scene), surface, qh);
+        }
         self.shell.commit();
 
         if let Shell::Window(window, shell) = &self.shell {
             if !expanded {
+                self.alert_input.surface_removed();
                 self.controls = None;
             } else if let Some(controls) = &mut self.controls {
                 if controls.configured {
@@ -728,6 +734,8 @@ impl App {
                         &frame,
                         (frame.width, frame.height),
                     )?;
+                    self.alert_input
+                        .submit(self.renderer.alert_target(&scene), surface, qh);
                     surface.commit();
                 }
             } else {
@@ -826,6 +834,7 @@ impl PopupHandler for App {
     fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
         if self.controls.as_ref().is_some_and(|c| c.popup == *popup) {
             self.controls = None;
+            self.alert_input.surface_removed();
             self.menu = None;
             self.needs_draw = true;
         }
@@ -927,6 +936,7 @@ impl OutputHandler for App {
             .as_ref()
             .is_none_or(|current| current == &output);
         if matches!(self.shell, Shell::Layer(_)) && (!self.configured || lost_output) {
+            self.alert_input.surface_removed();
             self.recreate_pending = true;
             self.configured = false;
             self.needs_draw = true;
@@ -945,6 +955,7 @@ impl LayerShellHandler for App {
             // toplevel fallback, does not affect the overlay.
             _ => return,
         }
+        self.alert_input.surface_removed();
         self.recreate_pending = true;
         self.configured = false;
         self.needs_draw = true;
@@ -1099,6 +1110,9 @@ impl PointerHandler for App {
                     self.drag = Some(drag);
                 }
                 PointerEventKind::Press { button, serial, .. } => {
+                    if !self.configured || (controls_surface && self.alert_input.pending()) {
+                        continue;
+                    }
                     let now = unix_millis();
                     if button == BTN_RIGHT {
                         self.menu = self.menu.is_none().then_some(OpenMenu {
@@ -1120,18 +1134,12 @@ impl PointerHandler for App {
                         }
                         continue;
                     }
-                    let state = self.service.snapshot(now);
-                    let alert_hit = controls_surface
-                        && state
-                            .alerts
-                            .first()
-                            .is_some_and(|alert| self.renderer.alert_hit(alert, x, y));
-                    if alert_hit {
-                        if let Some(url) = state.alerts[0].url.as_deref() {
-                            links::open_url(url);
+                    if let Some(id) = self.alert_input.hit(x, y).filter(|_| controls_surface) {
+                        if let Some(alert) = self.service.dismiss_active(id, now) {
+                            if let Some(url) = alert.url.as_deref() {
+                                links::open_url(url);
+                            }
                         }
-                        self.service.dismiss_oldest(now);
-                        self.last_tap_ms = now;
                         self.needs_draw = true;
                         continue;
                     }

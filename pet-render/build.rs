@@ -33,7 +33,6 @@ const MAGIC: &[u8] = b"GPTPK002";
 fn main() {
     println!("cargo:rerun-if-env-changed=PET_ANIMATIONS_DIR");
     println!("cargo:rerun-if-env-changed=PET_ANIMATIONS_URL");
-    println!("cargo:rerun-if-changed=assets/gpt");
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("out dir")).join("gpt");
@@ -42,6 +41,7 @@ fn main() {
     let local_dir = env::var_os("PET_ANIMATIONS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest.join("assets/gpt"));
+    println!("cargo:rerun-if-changed={}", local_dir.display());
     let base = env::var("PET_ANIMATIONS_URL").unwrap_or_else(|_| REGISTRY_BASE.to_owned());
 
     for file in FILES {
