@@ -33,6 +33,8 @@ const PET_CY: f32 = 268.0;
 // most alert bubbles.
 const SPRITE_X: f32 = 30.0;
 const SPRITE_Y: f32 = 79.0;
+const SPRITE_WIDTH: f32 = 280.0;
+const SPRITE_HEIGHT: f32 = 252.0;
 // Cross-fade briefly when the active clip changes.  Keeping the previous pose
 // visible while the next clip starts avoids a hard jump (and any one-frame gap)
 // between idle, actions, alerts, and sleep.
@@ -211,29 +213,103 @@ impl Renderer {
     }
 
     pub fn render(&self, scene: &Scene<'_>) -> Frame {
+        Self::frame(self.render_scene(scene))
+    }
+
+    /// Size of the resting Wayland surface at this scale.
+    pub fn desktop_pet_size(&self) -> (u32, u32) {
+        (
+            (SPRITE_WIDTH * self.scale).round() as u32,
+            (SPRITE_HEIGHT * self.scale).round() as u32,
+        )
+    }
+
+    /// Place the animation at the bottom right of the canvas so the desktop
+    /// can crop to the sprite and expand up and left for alerts and menus.
+    pub fn render_desktop(&self, scene: &Scene<'_>, menu: Option<&Menu<'_>>) -> Frame {
+        let mut pixmap = self.render_pet(scene, true);
+        self.draw_controls(&mut pixmap, scene, menu);
+        Self::frame(pixmap)
+    }
+
+    /// Render the desktop animation and controls on separate Wayland surfaces.
+    pub fn render_desktop_pet(&self, scene: &Scene<'_>) -> Frame {
+        Self::frame(self.render_pet(scene, true))
+    }
+
+    pub fn render_desktop_controls(&self, scene: &Scene<'_>, menu: Option<&Menu<'_>>) -> Frame {
+        let mut pixmap = self.canvas();
+        self.draw_controls(&mut pixmap, scene, menu);
+        Self::frame(pixmap)
+    }
+
+    fn draw_controls(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, menu: Option<&Menu<'_>>) {
+        self.draw_scene_alert(pixmap, scene);
+        if let Some(menu) = menu {
+            self.draw_menu(pixmap, menu, false);
+        }
+    }
+
+    fn canvas(&self) -> Pixmap {
         let width = self.width();
         let height = self.height();
-        let mut pixmap = Pixmap::new(width, height).unwrap_or_else(|| {
+        Pixmap::new(width, height).unwrap_or_else(|| {
             // A 1x1 fallback is preferable to panicking inside a UI draw call.
             Pixmap::new(1, 1).expect("1x1 pixmap")
-        });
-        let transform = Transform::from_scale(self.scale, self.scale);
+        })
+    }
 
-        self.draw_pet(&mut pixmap, scene, transform);
+    fn render_scene(&self, scene: &Scene<'_>) -> Pixmap {
+        let mut pixmap = self.render_pet(scene, false);
+        self.draw_scene_alert(&mut pixmap, scene);
+        pixmap
+    }
+
+    fn render_pet(&self, scene: &Scene<'_>, desktop: bool) -> Pixmap {
+        let mut pixmap = self.canvas();
+        let transform = Transform::from_scale(self.scale, self.scale);
+        if desktop {
+            let (width, height) = self.desktop_pet_size();
+            let x = (self.width() - width) as f32;
+            let y = (self.height() - height) as f32;
+            let sprite_transform = transform.post_translate(x, y);
+            if !self.draw_sprite_pet(&mut pixmap, scene, sprite_transform) {
+                // The procedural pet's ground shadow ends at logical y=340.
+                let vector_transform = transform.post_translate(
+                    x - SPRITE_X * self.scale,
+                    pixmap.height() as f32 - 340.0 * self.scale,
+                );
+                self.draw_vector_pet(&mut pixmap, scene, vector_transform);
+            }
+        } else {
+            let sprite_transform =
+                transform.post_translate(SPRITE_X * self.scale, SPRITE_Y * self.scale);
+            if !self.draw_sprite_pet(&mut pixmap, scene, sprite_transform) {
+                self.draw_vector_pet(&mut pixmap, scene, transform);
+            }
+            self.draw_sleep_zs(&mut pixmap, scene);
+            self.draw_nameplate(&mut pixmap, scene.pet, transform);
+        }
+        pixmap
+    }
+
+    fn draw_scene_alert(&self, pixmap: &mut Pixmap, scene: &Scene<'_>) {
         if let Some(alert) = scene.alerts.first() {
             self.draw_alert(
-                &mut pixmap,
+                pixmap,
                 scene,
                 alert,
                 scene.alerts.len().saturating_sub(1),
-                transform,
+                Transform::from_scale(self.scale, self.scale),
             );
         }
+    }
 
+    fn frame(pixmap: Pixmap) -> Frame {
         Frame {
             width: pixmap.width(),
             height: pixmap.height(),
-            pixels: pixmap.data().to_vec(),
+            pixels: pixmap.take(),
         }
     }
 
@@ -315,21 +391,20 @@ impl Renderer {
 
     /// Render the pet and alert bubble, then draw a menu over the canvas.
     pub fn render_menu(&self, scene: &Scene<'_>, menu: &Menu<'_>) -> Frame {
-        let base = self.render(scene);
-        let width = base.width;
-        let height = base.height;
-        let Some(size) = tiny_skia::IntSize::from_wh(width, height) else {
-            return base;
-        };
-        let Some(mut pixmap) = Pixmap::from_vec(base.pixels, size) else {
-            return self.render(scene);
-        };
+        let mut pixmap = self.render_scene(scene);
+        self.draw_menu(&mut pixmap, menu, true);
+        Self::frame(pixmap)
+    }
+
+    fn draw_menu(&self, pixmap: &mut Pixmap, menu: &Menu<'_>, dim_canvas: bool) {
         let transform = Transform::from_scale(self.scale, self.scale);
         let layout = self.menu_layout(menu);
 
         // Dim the canvas so the menu reads clearly against the pet and alerts.
-        let dim = rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0);
-        fill_path(&mut pixmap, &dim, color(20, 16, 28, 0.20), transform);
+        if dim_canvas {
+            let dim = rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0);
+            fill_path(pixmap, &dim, color(20, 16, 28, 0.20), transform);
+        }
 
         let shadow = rounded_rect(
             layout.x + 2.0,
@@ -338,20 +413,14 @@ impl Renderer {
             layout.height,
             13.0,
         );
-        fill_path(&mut pixmap, &shadow, color(8, 6, 14, 0.32), transform);
+        fill_path(pixmap, &shadow, color(8, 6, 14, 0.32), transform);
 
         let panel = rounded_rect(layout.x, layout.y, layout.width, layout.height, 13.0);
-        fill_path(&mut pixmap, &panel, color(43, 36, 54, 0.98), transform);
-        stroke_path(
-            &mut pixmap,
-            &panel,
-            color(255, 255, 255, 0.14),
-            1.0,
-            transform,
-        );
+        fill_path(pixmap, &panel, color(43, 36, 54, 0.98), transform);
+        stroke_path(pixmap, &panel, color(255, 255, 255, 0.14), 1.0, transform);
 
         draw_text(
-            &mut pixmap,
+            pixmap,
             &self.bold,
             menu.title,
             layout.x + MENU_PAD + 2.0,
@@ -373,21 +442,15 @@ impl Renderer {
                     layout.x + layout.width - MENU_PAD,
                     y - MENU_SEPARATOR_HEIGHT / 2.0,
                 ) {
-                    stroke_path(
-                        &mut pixmap,
-                        &line,
-                        color(255, 255, 255, 0.13),
-                        1.0,
-                        transform,
-                    );
+                    stroke_path(pixmap, &line, color(255, 255, 255, 0.13), 1.0, transform);
                 }
             }
             if menu.hovered == Some(index) {
                 let row = rounded_rect(x, y, item_width, item_height, 8.0);
-                fill_path(&mut pixmap, &row, color(255, 255, 255, 0.12), transform);
+                fill_path(pixmap, &row, color(255, 255, 255, 0.12), transform);
             }
             draw_text(
-                &mut pixmap,
+                pixmap,
                 &self.regular,
                 label,
                 x + 8.0,
@@ -397,12 +460,6 @@ impl Renderer {
                 [247, 241, 232],
                 1.0,
             );
-        }
-
-        Frame {
-            width: pixmap.width(),
-            height: pixmap.height(),
-            pixels: pixmap.data().to_vec(),
         }
     }
 
@@ -588,22 +645,12 @@ impl Renderer {
         }
     }
 
-    fn draw_pet(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, transform: Transform) {
-        if self.draw_sprite_pet(pixmap, scene, transform) {
-            self.draw_sleep_zs(pixmap, scene, transform);
-            self.draw_nameplate(pixmap, scene.pet, transform);
-            return;
-        }
-        self.draw_vector_pet(pixmap, scene, transform);
-        self.draw_nameplate(pixmap, scene.pet, transform);
-    }
-
     /// Draw the bundled GPT animation frame for the current scene.
     fn draw_sprite_pet(
         &self,
         pixmap: &mut Pixmap,
         scene: &Scene<'_>,
-        _transform: Transform,
+        transform: Transform,
     ) -> bool {
         let Some((animation, index)) = self.scene_animation(scene) else {
             return false;
@@ -655,13 +702,10 @@ impl Renderer {
             blend_pixmaps(&previous.pixmap, &cached.pixmap, progress)
         });
         let sprite = blended.as_ref().unwrap_or(&cached.pixmap);
-        let scale = self.scale;
         let paint = PixmapPaint {
             quality: FilterQuality::Bilinear,
             ..PixmapPaint::default()
         };
-        let transform =
-            Transform::from_row(scale, 0.0, 0.0, scale, SPRITE_X * scale, SPRITE_Y * scale);
         pixmap.draw_pixmap(0, 0, sprite.as_ref(), &paint, transform, None);
         true
     }
@@ -1051,11 +1095,9 @@ impl Renderer {
                 }
             }
         }
-
-        self.draw_sleep_zs(pixmap, scene, transform);
     }
 
-    fn draw_sleep_zs(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, _transform: Transform) {
+    fn draw_sleep_zs(&self, pixmap: &mut Pixmap, scene: &Scene<'_>) {
         if !scene.pet.asleep {
             return;
         }
@@ -1620,6 +1662,35 @@ mod tests {
         });
         assert_eq!(frame.width, 680);
         assert_eq!(frame.height, 720);
+    }
+
+    #[test]
+    fn desktop_pet_fits_in_the_scaled_animation_viewport() {
+        for (scale, size) in [(1.0, (280, 252)), (1.33, (372, 335))] {
+            let renderer = Renderer::new(scale).unwrap();
+            assert_eq!(renderer.desktop_pet_size(), size);
+            for species in [Species::Cat, Species::Fox, Species::Slime] {
+                let frame = renderer.render_desktop(
+                    &Scene {
+                        pet: &pet().with_species(species),
+                        alerts: &[],
+                        now_ms: 1_000,
+                    },
+                    None,
+                );
+                let left = (frame.width - size.0) as usize;
+                let top = (frame.height - size.1) as usize;
+                let mut visible = false;
+                for (index, alpha) in frame.rgba().iter().skip(3).step_by(4).enumerate() {
+                    if *alpha != 0 {
+                        visible = true;
+                        assert!(index % frame.width as usize >= left);
+                        assert!(index / frame.width as usize >= top);
+                    }
+                }
+                assert!(visible);
+            }
+        }
     }
 
     #[test]

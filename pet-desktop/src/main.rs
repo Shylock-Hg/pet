@@ -8,10 +8,10 @@ use pet_core::{
     default_state_path, load_pet, save_pet, unix_millis, Action, Pet, Species, DEFAULT_LISTEN_ADDR,
     DEFAULT_PET_NAME,
 };
-use pet_render::{Menu, Renderer, Scene};
+use pet_render::{Frame, Menu, Renderer, Scene};
 use pet_server::{spawn, ServerOptions, Service};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
     reexports::{
@@ -20,7 +20,10 @@ use smithay_client_toolkit::{
         client::{
             globals::{registry_queue_init, GlobalList},
             protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-            Connection, QueueHandle,
+            Connection, Proxy, QueueHandle,
+        },
+        protocols::xdg::shell::client::xdg_positioner::{
+            Anchor as PopupAnchor, ConstraintAdjustment, Gravity,
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -35,8 +38,9 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
         xdg::{
+            popup::{Popup, PopupConfigure, PopupHandler},
             window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
-            XdgShell,
+            XdgPositioner, XdgShell, XdgSurface,
         },
         WaylandSurface,
     },
@@ -72,6 +76,38 @@ const MENU_ACTIONS: [Action; 7] = [
 const MENU_SEPARATOR_BEFORE: usize = 7;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+
+// Round the silhouette out to small tiles to keep Wayland region requests
+// manageable even when the animation has many antialiased edges.
+const INPUT_TILE: usize = 4;
+type InputRect = (i32, i32, i32, i32);
+
+fn input_rects(pixels: &[u8], width: usize) -> Vec<InputRect> {
+    let stride = width * 4;
+    let mut rects = Vec::new();
+    for (tile_y, rows) in pixels.chunks(stride * INPUT_TILE).enumerate() {
+        let mut start = None;
+        for x in (0..width).step_by(INPUT_TILE).chain(std::iter::once(width)) {
+            let end = (x + INPUT_TILE).min(width);
+            let covered = rows.chunks_exact(stride).any(|row| {
+                row[x * 4..end * 4]
+                    .chunks_exact(4)
+                    .any(|pixel| pixel[3] != 0)
+            });
+            if covered {
+                start.get_or_insert(x);
+            } else if let Some(left) = start.take() {
+                rects.push((
+                    left as i32,
+                    (tile_y * INPUT_TILE) as i32,
+                    (x - left) as i32,
+                    (rows.len() / stride) as i32,
+                ));
+            }
+        }
+    }
+    rects
+}
 
 struct Options {
     listen: String,
@@ -241,26 +277,26 @@ fn run() -> Result<(), String> {
 
 enum Shell {
     Layer(LayerSurface),
-    Window(Window),
+    Window(Window, XdgShell),
 }
 
 impl Shell {
     fn surface(&self) -> &wl_surface::WlSurface {
         match self {
             Self::Layer(layer) => layer.wl_surface(),
-            Self::Window(window) => window.wl_surface(),
+            Self::Window(window, _) => window.wl_surface(),
         }
     }
 
     fn commit(&self) {
         match self {
             Self::Layer(layer) => layer.commit(),
-            Self::Window(window) => window.commit(),
+            Self::Window(window, _) => window.commit(),
         }
     }
 
     fn start_window_move(&self, seat: Option<&wl_seat::WlSeat>, serial: u32) {
-        if let (Self::Window(window), Some(seat)) = (self, seat) {
+        if let (Self::Window(window, _), Some(seat)) = (self, seat) {
             window.move_(seat, serial);
         }
     }
@@ -318,6 +354,12 @@ struct OpenMenu {
     hovered: Option<usize>,
 }
 
+struct Controls {
+    popup: Popup,
+    configured: bool,
+    input_rects: Option<Vec<InputRect>>,
+}
+
 struct App {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -328,7 +370,10 @@ struct App {
     layer_shell: Option<LayerShell>,
     renderer: Renderer,
     service: Arc<Service>,
+    controls: Option<Controls>,
     shell: Shell,
+    surface_size: (u32, u32),
+    input_rects: Option<Vec<InputRect>>,
     /// Set when the compositor closed our layer surface (it is not a user
     /// request to quit); the surface is recreated once an output is available.
     recreate_pending: bool,
@@ -337,7 +382,6 @@ struct App {
     exit: bool,
     pointer: Option<wl_pointer::WlPointer>,
     seat: Option<wl_seat::WlSeat>,
-    pointer_position: (f64, f64),
     drag: Option<DragState>,
     drag_remainder: (f64, f64),
     layer_margin: (i32, i32),
@@ -364,6 +408,7 @@ impl App {
         };
         let width = renderer.width();
         let height = renderer.height();
+        let pet_size = renderer.desktop_pet_size();
         let shm = Shm::bind(globals, qh).map_err(|error| format!("wl_shm unavailable: {error}"))?;
         let pool = SlotPool::new((width * height * 4) as usize, &shm)
             .map_err(|error| format!("could not allocate shared memory: {error}"))?;
@@ -393,7 +438,7 @@ impl App {
                 &compositor,
                 layer_shell,
                 qh,
-                (width, height),
+                pet_size,
                 (24, 24),
             ))
         } else {
@@ -406,10 +451,10 @@ impl App {
             let window = xdg_shell.create_window(surface, WindowDecorations::None, qh);
             window.set_title("Pet");
             window.set_app_id(APP_ID);
-            window.set_min_size(Some((width, height)));
-            window.set_max_size(Some((width, height)));
+            window.set_min_size(Some(pet_size));
+            window.set_max_size(Some(pet_size));
             window.commit();
-            Shell::Window(window)
+            Shell::Window(window, xdg_shell)
         };
 
         Ok(Self {
@@ -422,14 +467,16 @@ impl App {
             layer_shell,
             renderer,
             service,
+            controls: None,
             shell,
+            surface_size: pet_size,
+            input_rects: None,
             recreate_pending: false,
             configured: false,
             needs_draw: true,
             exit: false,
             pointer: None,
             seat: None,
-            pointer_position: (0.0, 0.0),
             drag: None,
             drag_remainder: (0.0, 0.0),
             layer_margin: (24, 24),
@@ -451,31 +498,17 @@ impl App {
         }
     }
 
-    fn logical_position(&self) -> (f32, f32) {
-        (
-            self.pointer_position.0 as f32 / self.renderer.scale(),
-            self.pointer_position.1 as f32 / self.renderer.scale(),
-        )
-    }
-
-    fn menu_hit(&self, open: OpenMenu) -> Option<usize> {
-        let (x, y) = self.logical_position();
-        self.renderer.menu_hit(&self.menu(open), x, y)
-    }
-
     /// Maximum layer-shell margins that keep the whole surface on the output.
-    fn layer_limits(&self) -> (i32, i32) {
-        let width = self.renderer.width() as i32;
-        let height = self.renderer.height() as i32;
-        let size = self
+    fn layer_limits(&self, size: (u32, u32)) -> (i32, i32) {
+        let output_size = self
             .output
             .as_ref()
             .and_then(|output| self.output_state.info(output))
             .and_then(|info| info.logical_size);
-        match size {
+        match output_size {
             Some((output_width, output_height)) => (
-                (output_width - width).max(0),
-                (output_height - height).max(0),
+                (output_width - size.0 as i32).max(0),
+                (output_height - size.1 as i32).max(0),
             ),
             // Older compositors may not expose a logical size.  Keep a bound
             // anyway so a long drag cannot overflow the protocol's i32 margin.
@@ -509,11 +542,7 @@ impl App {
             }
         }
         let bounds = if unknown { None } else { bounds };
-        clamp_layer_margin(
-            self.layer_margin,
-            (self.renderer.width(), self.renderer.height()),
-            bounds,
-        )
+        clamp_layer_margin(self.layer_margin, self.renderer.desktop_pet_size(), bounds)
     }
 
     /// Move a layer surface by a pointer displacement.  Layer surfaces are
@@ -524,8 +553,9 @@ impl App {
         let wanted_y = self.drag_remainder.1 + delta.1;
         let step_x = wanted_x.trunc() as i32;
         let step_y = wanted_y.trunc() as i32;
-        let (max_right, max_bottom) = self.layer_limits();
-        let (old_right, old_bottom) = self.layer_margin;
+        let (max_right, max_bottom) = self.layer_limits(self.surface_size);
+        let old_right = self.layer_margin.0.min(max_right);
+        let old_bottom = self.layer_margin.1.min(max_bottom);
         let new_right = (old_right - step_x).clamp(0, max_right);
         let new_bottom = (old_bottom - step_y).clamp(0, max_bottom);
         let applied = (old_right - new_right, old_bottom - new_bottom);
@@ -534,7 +564,12 @@ impl App {
                 layer.set_margin(0, new_right, new_bottom, 0);
                 layer.commit();
             }
-            self.layer_margin = (new_right, new_bottom);
+            if applied.0 != 0 {
+                self.layer_margin.0 = new_right;
+            }
+            if applied.1 != 0 {
+                self.layer_margin.1 = new_bottom;
+            }
         }
         // Discard the integer part that was clamped away at an edge, but keep
         // the fractional part so slow, high-resolution drags stay smooth.
@@ -598,19 +633,15 @@ impl App {
             return false;
         }
         let margin = self.clamped_layer_margin();
-        let layer = create_layer_surface(
-            &self.compositor,
-            layer_shell,
-            qh,
-            (self.renderer.width(), self.renderer.height()),
-            margin,
-        );
+        let size = self.renderer.desktop_pet_size();
+        let layer = create_layer_surface(&self.compositor, layer_shell, qh, size, margin);
         self.shell = Shell::Layer(layer);
+        self.surface_size = size;
+        self.input_rects = None;
         self.recreate_pending = false;
         self.configured = false;
         self.layer_margin = margin;
         self.output = None;
-        self.pointer_position = (0.0, 0.0);
         self.drag = None;
         self.drag_remainder = (0.0, 0.0);
         self.menu = None;
@@ -639,31 +670,165 @@ impl App {
             alerts: &state.alerts,
             now_ms: now,
         };
-        let frame = if let Some(open) = self.menu {
-            self.renderer.render_menu(&scene, &self.menu(open))
-        } else {
-            self.renderer.render(&scene)
+        let menu = self.menu.map(|open| self.menu(open));
+        let expanded = menu.is_some() || !scene.alerts.is_empty();
+        let pet_size = self.renderer.desktop_pet_size();
+        let (frame, size) = match &self.shell {
+            Shell::Window(..) => (self.renderer.render_desktop_pet(&scene), pet_size),
+            Shell::Layer(_) => {
+                let frame = self.renderer.render_desktop(&scene, menu.as_ref());
+                // Keep local coordinates stable during a drag.
+                let size = if self.drag.is_some() {
+                    self.surface_size
+                } else if expanded {
+                    (frame.width, frame.height)
+                } else {
+                    pet_size
+                };
+                (frame, size)
+            }
         };
-        let width = frame.width as i32;
-        let height = frame.height as i32;
-        let (buffer, canvas) = self
-            .pool
-            .create_buffer(width, height, width * 4, wl_shm::Format::Argb8888)
-            .map_err(|error| format!("could not create Wayland buffer: {error}"))?;
-        for (destination, source) in canvas.chunks_exact_mut(4).zip(frame.rgba().chunks_exact(4)) {
-            destination[0] = source[2];
-            destination[1] = source[1];
-            destination[2] = source[0];
-            destination[3] = source[3];
-        }
         let surface = self.shell.surface();
-        surface.damage_buffer(0, 0, width, height);
+        attach_frame(
+            &mut self.pool,
+            &self.compositor,
+            surface,
+            &mut self.input_rects,
+            &frame,
+            size,
+        )?;
+        if self.surface_size != size {
+            if let Shell::Layer(layer) = &self.shell {
+                layer.set_size(size.0, size.1);
+                let (max_right, max_bottom) = self.layer_limits(size);
+                layer.set_margin(
+                    0,
+                    self.layer_margin.0.min(max_right),
+                    self.layer_margin.1.min(max_bottom),
+                    0,
+                );
+            }
+            self.surface_size = size;
+        }
         surface.frame(qh, FrameCallbackData(surface.clone()));
-        buffer
-            .attach_to(surface)
-            .map_err(|error| format!("could not attach Wayland buffer: {error}"))?;
         self.shell.commit();
+
+        if let Shell::Window(window, shell) = &self.shell {
+            if !expanded {
+                self.controls = None;
+            } else if let Some(controls) = &mut self.controls {
+                if controls.configured {
+                    let frame = self.renderer.render_desktop_controls(&scene, menu.as_ref());
+                    let surface = controls.popup.wl_surface();
+                    attach_frame(
+                        &mut self.pool,
+                        &self.compositor,
+                        surface,
+                        &mut controls.input_rects,
+                        &frame,
+                        (frame.width, frame.height),
+                    )?;
+                    surface.commit();
+                }
+            } else {
+                // Prefer the same bottom-right alignment as the overlay. Let
+                // the compositor slide controls independently at output edges.
+                let position = XdgPositioner::new(shell).map_err(|e| e.to_string())?;
+                position.set_size(frame.width as i32, frame.height as i32);
+                position.set_anchor_rect(0, 0, pet_size.0 as i32, pet_size.1 as i32);
+                position.set_anchor(PopupAnchor::BottomRight);
+                position.set_gravity(Gravity::TopLeft);
+                position.set_constraint_adjustment(
+                    ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY,
+                );
+                if position.version() >= 3 {
+                    position.set_reactive();
+                }
+                let popup =
+                    Popup::new(window.xdg_surface(), &position, qh, &self.compositor, shell)
+                        .map_err(|e| e.to_string())?;
+                self.controls = Some(Controls {
+                    popup,
+                    configured: false,
+                    input_rects: None,
+                });
+            }
+        }
         Ok(())
+    }
+}
+
+fn attach_frame(
+    pool: &mut SlotPool,
+    compositor: &CompositorState,
+    surface: &wl_surface::WlSurface,
+    previous_rects: &mut Option<Vec<InputRect>>,
+    frame: &Frame,
+    size: (u32, u32),
+) -> Result<(), String> {
+    let (width, height) = (size.0 as i32, size.1 as i32);
+    let offset = (frame.width - size.0, frame.height - size.1);
+    let (buffer, canvas) = pool
+        .create_buffer(width, height, width * 4, wl_shm::Format::Argb8888)
+        .map_err(|error| format!("could not create Wayland buffer: {error}"))?;
+    let frame_stride = frame.width as usize * 4;
+    let stride = width as usize * 4;
+    let canvas = &mut canvas[..stride * height as usize];
+    let left = offset.0 as usize * 4;
+    let source_rows = frame
+        .rgba()
+        .chunks_exact(frame_stride)
+        .skip(offset.1 as usize);
+    for (row, source_row) in canvas.chunks_exact_mut(stride).zip(source_rows) {
+        for (destination, source) in row
+            .chunks_exact_mut(4)
+            .zip(source_row[left..left + stride].chunks_exact(4))
+        {
+            destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+        }
+    }
+    let rects = input_rects(canvas, width as usize);
+    let region = if previous_rects.as_ref() == Some(&rects) {
+        None
+    } else {
+        let region = Region::new(compositor)
+            .map_err(|error| format!("could not create Wayland input region: {error}"))?;
+        for &(x, y, width, height) in &rects {
+            region.add(x, y, width, height);
+        }
+        Some(region)
+    };
+    buffer
+        .attach_to(surface)
+        .map_err(|error| format!("could not attach Wayland buffer: {error}"))?;
+    if let Some(region) = &region {
+        surface.set_input_region(Some(region.wl_region()));
+        *previous_rects = Some(rects);
+    }
+    surface.damage_buffer(0, 0, width, height);
+    Ok(())
+}
+
+impl PopupHandler for App {
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        popup: &Popup,
+        _: PopupConfigure,
+    ) {
+        if let Some(controls) = self.controls.as_mut().filter(|c| c.popup == *popup) {
+            controls.configured = true;
+            self.needs_draw = true;
+        }
+    }
+
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+        if self.controls.as_ref().is_some_and(|c| c.popup == *popup) {
+            self.controls = None;
+            self.menu = None;
+            self.needs_draw = true;
+        }
     }
 }
 
@@ -878,14 +1043,33 @@ impl PointerHandler for App {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if event.surface != *self.shell.surface() {
+            let popup = self
+                .controls
+                .as_ref()
+                .is_some_and(|c| event.surface == *c.popup.wl_surface());
+            let controls_surface = popup || matches!(self.shell, Shell::Layer(_));
+            if !popup && event.surface != *self.shell.surface() {
                 continue;
             }
-            self.pointer_position = (event.position.0, event.position.1);
+            // Popup coordinates already refer to the full controls canvas.
+            let (dx, dy) = if popup {
+                (0, 0)
+            } else {
+                (
+                    self.renderer.width() - self.surface_size.0,
+                    self.renderer.height() - self.surface_size.1,
+                )
+            };
+            let x = (event.position.0 as f32 + dx as f32) / self.renderer.scale();
+            let y = (event.position.1 as f32 + dy as f32) / self.renderer.scale();
+            let menu_hit = self
+                .menu
+                .filter(|_| controls_surface)
+                .and_then(|open| self.renderer.menu_hit(&self.menu(open), x, y));
             match event.kind {
                 PointerEventKind::Motion { .. } => {
                     if let Some(mut open) = self.menu {
-                        let hovered = self.menu_hit(open);
+                        let hovered = menu_hit;
                         if hovered != open.hovered {
                             open.hovered = hovered;
                             self.menu = Some(open);
@@ -900,13 +1084,12 @@ impl PointerHandler for App {
                         if was_moved {
                             let applied = self.move_layer_by(delta);
                             drag.record_applied(delta, applied);
-                        } else if matches!(self.shell, Shell::Window(_)) {
+                        } else if matches!(self.shell, Shell::Window(..)) {
                             // Wayland does not let clients position a normal
                             // toplevel, so hand the drag to the compositor.
                             self.shell
                                 .start_window_move(self.seat.as_ref(), drag.serial);
                             self.drag_remainder = (0.0, 0.0);
-                            self.pointer_position = (event.position.0, event.position.1);
                             continue;
                         } else {
                             let applied = self.move_layer_by(delta);
@@ -918,8 +1101,7 @@ impl PointerHandler for App {
                 PointerEventKind::Press { button, serial, .. } => {
                     let now = unix_millis();
                     if button == BTN_RIGHT {
-                        let (x, y) = self.logical_position();
-                        self.menu = Some(OpenMenu {
+                        self.menu = self.menu.is_none().then_some(OpenMenu {
                             origin: (x, y),
                             hovered: None,
                         });
@@ -929,8 +1111,8 @@ impl PointerHandler for App {
                     if button != BTN_LEFT {
                         continue;
                     }
-                    if let Some(open) = self.menu {
-                        if let Some(index) = self.menu_hit(open) {
+                    if self.menu.is_some() {
+                        if let Some(index) = menu_hit {
                             self.choose_menu(index);
                         } else {
                             self.menu = None;
@@ -939,11 +1121,11 @@ impl PointerHandler for App {
                         continue;
                     }
                     let state = self.service.snapshot(now);
-                    let (x, y) = self.logical_position();
-                    let alert_hit = state
-                        .alerts
-                        .first()
-                        .is_some_and(|alert| self.renderer.alert_hit(alert, x, y));
+                    let alert_hit = controls_surface
+                        && state
+                            .alerts
+                            .first()
+                            .is_some_and(|alert| self.renderer.alert_hit(alert, x, y));
                     if alert_hit {
                         if let Some(url) = state.alerts[0].url.as_deref() {
                             open_url(url);
@@ -951,6 +1133,9 @@ impl PointerHandler for App {
                         self.service.dismiss_oldest(now);
                         self.last_tap_ms = now;
                         self.needs_draw = true;
+                        continue;
+                    }
+                    if popup {
                         continue;
                     }
                     // A plain click still cuddles/feeds; pressing and moving
@@ -972,9 +1157,9 @@ impl PointerHandler for App {
                     }
                     self.drag_remainder = (0.0, 0.0);
                 }
-                PointerEventKind::Leave { .. } => {
-                    // A Wayland pointer keeps its focus while a button is held,
-                    // so leaving without a release should not lose the drag.
+                PointerEventKind::Leave { .. } if controls_surface && self.menu.is_some() => {
+                    self.menu = None;
+                    self.needs_draw = true;
                 }
                 _ => {}
             }
@@ -1090,8 +1275,22 @@ fn print_help() {
 }
 
 #[cfg(test)]
-mod layer_margin_tests {
-    use super::clamp_layer_margin;
+mod tests {
+    use super::{clamp_layer_margin, input_rects};
+
+    #[test]
+    fn input_region_covers_visible_tiles_only() {
+        // Ten columns and five rows exercise partial tiles at both edges.
+        let mut pixels = [0; 10 * 5 * 4];
+        pixels[3] = 255;
+        pixels[9 * 4 + 3] = 1;
+        pixels[(4 * 10 + 7) * 4 + 3] = 255;
+        assert_eq!(
+            input_rects(&pixels, 10),
+            [(0, 0, 4, 4), (8, 0, 2, 4), (4, 4, 4, 1)]
+        );
+        assert!(input_rects(&[0; 10 * 5 * 4], 10).is_empty());
+    }
 
     #[test]
     fn replacement_margin_is_clamped_to_a_smaller_output() {

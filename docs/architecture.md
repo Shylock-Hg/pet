@@ -95,10 +95,12 @@ cannot position its own toplevel, so the app hands the drag to the compositor's
 interactive move request. A short press without crossing the drag threshold
 remains a click and triggers the usual cuddle/feed action.
 
-The drawing area is the whole 340×360 logical canvas. The transparent region is
-still inside the layer surface, so clicks near the pet are captured by the pet
-window rather than passed through. A future improvement is to set a tighter
-input region for the pet/bubble shapes.
+At 1× scale the resting desktop surface is 280×252, the size of the animation
+frame. The layer surface expands up and left for alerts and the action menu.
+The xdg-shell fallback keeps the pet at its resting size and draws controls
+in a popup that the compositor can slide into view at screen edges.
+Wayland's input region follows the rendered content in small tiles so the
+surrounding transparent space passes pointer events through.
 
 ### Alert transport
 
