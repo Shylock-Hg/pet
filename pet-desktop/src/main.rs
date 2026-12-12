@@ -215,6 +215,9 @@ fn run() -> Result<(), String> {
         event_loop
             .dispatch(Duration::from_millis(16), &mut app)
             .map_err(|error| format!("Wayland event loop failed: {error}"))?;
+        // Put the pet back after a suspend/resume or monitor hotplug closed
+        // its layer surface, as soon as an output is available again.
+        app.recreate_layer_surface(&qh);
         let now = unix_millis();
         app.service.tick(now);
         if app.persist && now.saturating_sub(last_save) >= 30_000 {
@@ -263,6 +266,52 @@ impl Shell {
     }
 }
 
+/// Create the overlay layer surface the pet is drawn on.
+///
+/// `margin` holds the (right, bottom) offsets chosen by the drag handler. The
+/// surface is created without an explicit output, so the compositor puts it
+/// on the active one. A compositor closes the surface when that output goes
+/// away (suspend/resume, monitor hotplug); the same helper is used to build a
+/// replacement instead of exiting.
+fn create_layer_surface(
+    compositor: &CompositorState,
+    layer_shell: &LayerShell,
+    qh: &QueueHandle<App>,
+    size: (u32, u32),
+    margin: (i32, i32),
+) -> LayerSurface {
+    let surface = compositor.create_surface(qh);
+    let layer = layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("pet"), None);
+    layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
+    layer.set_margin(0, margin.0, margin.1, 0);
+    layer.set_exclusive_zone(0);
+    // The pet is a passive overlay: it must never take keyboard focus or
+    // swallow keystrokes meant for the application underneath it.
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.set_size(size.0, size.1);
+    layer.commit();
+    layer
+}
+
+/// Clamp a saved right/bottom margin so the surface fits inside an output.
+///
+/// Margins are chosen for the output the pet was last dragged on. After that
+/// output disappears the replacement may land on a smaller screen, where the
+/// old margins would place it completely outside the visible area. When the
+/// destination bounds are unknown, bottom-right is the only safe position.
+fn clamp_layer_margin(
+    margin: (i32, i32),
+    surface: (u32, u32),
+    bounds: Option<(i32, i32)>,
+) -> (i32, i32) {
+    let Some((width, height)) = bounds else {
+        return (0, 0);
+    };
+    let max_right = (width - surface.0 as i32).max(0);
+    let max_bottom = (height - surface.1 as i32).max(0);
+    (margin.0.clamp(0, max_right), margin.1.clamp(0, max_bottom))
+}
+
 #[derive(Clone, Copy)]
 struct OpenMenu {
     origin: (f32, f32),
@@ -275,9 +324,14 @@ struct App {
     seat_state: SeatState,
     shm: Shm,
     pool: SlotPool,
+    compositor: CompositorState,
+    layer_shell: Option<LayerShell>,
     renderer: Renderer,
     service: Arc<Service>,
     shell: Shell,
+    /// Set when the compositor closed our layer surface (it is not a user
+    /// request to quit); the surface is recreated once an output is available.
+    recreate_pending: bool,
     configured: bool,
     needs_draw: bool,
     exit: bool,
@@ -315,7 +369,6 @@ impl App {
             .map_err(|error| format!("could not allocate shared memory: {error}"))?;
         let compositor = CompositorState::bind(globals, qh)
             .map_err(|error| format!("wl_compositor unavailable: {error}"))?;
-        let surface = compositor.create_surface(qh);
 
         let layer_shell_enabled = options.layer_shell && cfg!(feature = "layer-shell");
         let layer_shell = if layer_shell_enabled {
@@ -335,24 +388,21 @@ impl App {
             None
         };
 
-        let shell = if let Some(layer_shell) = layer_shell {
-            let layer =
-                layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("pet"), None);
-            layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
-            layer.set_margin(0, 24, 24, 0);
-            layer.set_exclusive_zone(0);
-            // The pet is a passive overlay: it must never take keyboard focus or
-            // swallow keystrokes meant for the application underneath it.
-            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-            layer.set_size(width, height);
-            layer.commit();
-            Shell::Layer(layer)
+        let shell = if let Some(layer_shell) = &layer_shell {
+            Shell::Layer(create_layer_surface(
+                &compositor,
+                layer_shell,
+                qh,
+                (width, height),
+                (24, 24),
+            ))
         } else {
             if options.layer_shell && cfg!(feature = "layer-shell") {
                 eprintln!("pet-desktop: using a normal undecorated window");
             }
             let xdg_shell = XdgShell::bind(globals, qh)
                 .map_err(|error| format!("xdg-shell unavailable: {error}"))?;
+            let surface = compositor.create_surface(qh);
             let window = xdg_shell.create_window(surface, WindowDecorations::None, qh);
             window.set_title("Pet");
             window.set_app_id(APP_ID);
@@ -368,9 +418,12 @@ impl App {
             seat_state: SeatState::new(globals, qh),
             shm,
             pool,
+            compositor,
+            layer_shell,
             renderer,
             service,
             shell,
+            recreate_pending: false,
             configured: false,
             needs_draw: true,
             exit: false,
@@ -430,6 +483,39 @@ impl App {
         }
     }
 
+    /// Clamp the saved margin to the smallest output we know about.
+    ///
+    /// The replacement layer surface is created without an explicit output so
+    /// the compositor can choose the active one. Using the smallest known
+    /// logical size keeps the pet visible whichever output it picks; the old
+    /// output may still be listed while it is being removed. If any candidate
+    /// has no logical size (compositors without xdg-output), fall back to the
+    /// bottom-right corner instead of trusting a margin from another screen.
+    fn clamped_layer_margin(&self) -> (i32, i32) {
+        let mut bounds: Option<(i32, i32)> = None;
+        let mut unknown = false;
+        for output in self.output_state.outputs() {
+            match self
+                .output_state
+                .info(&output)
+                .and_then(|info| info.logical_size)
+            {
+                Some(size) => {
+                    bounds = Some(bounds.map_or(size, |current| {
+                        (current.0.min(size.0), current.1.min(size.1))
+                    }));
+                }
+                None => unknown = true,
+            }
+        }
+        let bounds = if unknown { None } else { bounds };
+        clamp_layer_margin(
+            self.layer_margin,
+            (self.renderer.width(), self.renderer.height()),
+            bounds,
+        )
+    }
+
     /// Move a layer surface by a pointer displacement.  Layer surfaces are
     /// anchored bottom-right, so increasing the right/bottom margin moves the
     /// pet left/up.  Returns the displacement that was actually applied.
@@ -481,6 +567,55 @@ impl App {
         }
         self.menu = None;
         self.needs_draw = true;
+    }
+
+    /// Recreate the layer surface the compositor closed.
+    ///
+    /// A layer surface is forced closed when its output disappears, which is
+    /// what happens on suspend/resume and on monitor hotplug. That is not a
+    /// request to quit: keep running and rebuild the surface. Returns `true`
+    /// once the replacement surface has been created.
+    fn recreate_layer_surface(&mut self, qh: &QueueHandle<Self>) -> bool {
+        if !self.recreate_pending {
+            return false;
+        }
+        let Some(layer_shell) = self.layer_shell.as_ref() else {
+            // A normal toplevel is not tied to an output, so there is nothing
+            // to rebuild; a user close still arrives via `request_close`.
+            self.recreate_pending = false;
+            return false;
+        };
+        // On resume the compositor removes every output first and re-adds
+        // them afterwards. Creating the surface while no output exists can
+        // leave it unconfigured, so wait for one to be advertised again.
+        // Waiting for its details also means a surface created after a batch
+        // of output removals is not replaced again by that same batch.
+        if !self
+            .output_state
+            .outputs()
+            .any(|output| self.output_state.info(&output).is_some())
+        {
+            return false;
+        }
+        let margin = self.clamped_layer_margin();
+        let layer = create_layer_surface(
+            &self.compositor,
+            layer_shell,
+            qh,
+            (self.renderer.width(), self.renderer.height()),
+            margin,
+        );
+        self.shell = Shell::Layer(layer);
+        self.recreate_pending = false;
+        self.configured = false;
+        self.layer_margin = margin;
+        self.output = None;
+        self.pointer_position = (0.0, 0.0);
+        self.drag = None;
+        self.drag_remainder = (0.0, 0.0);
+        self.menu = None;
+        self.needs_draw = true;
+        true
     }
 
     fn save(&self) {
@@ -597,6 +732,9 @@ impl OutputHandler for App {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        // Recreation is deferred to the main loop so all registry changes in
+        // this event batch (output removal plus addition on resume) have been
+        // processed before a replacement surface is created.
     }
 
     fn update_output(
@@ -611,24 +749,59 @@ impl OutputHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
+        output: wl_output::WlOutput,
     ) {
+        // SCTK calls this before removing the output from `OutputState`. If
+        // the surface was on this output, its destination is still unknown,
+        // or a replacement was created while outputs were disappearing but
+        // never got configured, schedule another recreation after the event
+        // batch. The main loop then sees the updated output list (or waits for
+        // a new output to appear).
+        let lost_output = self
+            .output
+            .as_ref()
+            .is_none_or(|current| current == &output);
+        if matches!(self.shell, Shell::Layer(_)) && (!self.configured || lost_output) {
+            self.recreate_pending = true;
+            self.configured = false;
+            self.needs_draw = true;
+        }
     }
 }
 
 impl LayerShellHandler for App {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
-        self.exit = true;
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        // The compositor sends `closed` when the surface's output goes away,
+        // for example across a suspend/resume cycle. The protocol expects the
+        // client to destroy the surface and create a new one, not to quit.
+        match &self.shell {
+            Shell::Layer(current) if current.wl_surface() == layer.wl_surface() => {}
+            // A stale close for a surface we already replaced, or the normal
+            // toplevel fallback, does not affect the overlay.
+            _ => return,
+        }
+        self.recreate_pending = true;
+        self.configured = false;
+        self.needs_draw = true;
+        // Do not create the replacement from inside this dispatch: the same
+        // batch may still contain the wl_output removal, and SCTK would still
+        // list that output as available. The main loop retries after the batch.
     }
 
     fn configure(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
+        layer: &LayerSurface,
         _configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        // A configure for a surface we already replaced must not mark the new
+        // surface as ready before it has received its own configure.
+        match &self.shell {
+            Shell::Layer(current) if current == layer => {}
+            _ => return,
+        }
         if !self.configured {
             self.configured = true;
             self.needs_draw = true;
@@ -914,4 +1087,34 @@ fn print_help() {
          clicked. The pet never captures keyboard input; use the 'Quit pet' menu\n\
          entry to close it.\n"
     );
+}
+
+#[cfg(test)]
+mod layer_margin_tests {
+    use super::clamp_layer_margin;
+
+    #[test]
+    fn replacement_margin_is_clamped_to_a_smaller_output() {
+        // A 340x360 pet dragged against the left edge of a 1600x1000 output
+        // has a 1260 right margin. On an 800x500 output only 460 fits.
+        assert_eq!(
+            clamp_layer_margin((1260, 700), (340, 360), Some((800, 500))),
+            (460, 140)
+        );
+    }
+
+    #[test]
+    fn replacement_margin_falls_back_to_the_corner_without_output_bounds() {
+        // Without xdg-output the compositor still chooses the destination, so
+        // an oversized margin from the previous screen must not be trusted.
+        assert_eq!(clamp_layer_margin((1260, 700), (340, 360), None), (0, 0));
+    }
+
+    #[test]
+    fn replacement_margin_cannot_be_negative_or_overflow_a_tiny_output() {
+        assert_eq!(
+            clamp_layer_margin((-3, -4), (340, 360), Some((200, 100))),
+            (0, 0)
+        );
+    }
 }

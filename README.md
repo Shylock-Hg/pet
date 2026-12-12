@@ -60,6 +60,12 @@ cargo build --release -p pet-desktop --no-default-features
 ./target/release/pet-desktop --no-layer-shell
 ```
 
+If the compositor forces the overlay closed (suspend/resume, or the monitor it
+was on is unplugged), the surface is recreated instead of the app exiting, so
+the pet comes back on the remaining screen. Its saved position is clamped to
+the new screen so it cannot come back off-screen. Only the **Quit pet** menu
+entry stops it.
+
 In another terminal:
 
 ```sh
