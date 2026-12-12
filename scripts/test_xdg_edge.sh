@@ -216,6 +216,19 @@ sleep .3
 test "$(cat "$work/opened")" = 'https://example.invalid/second'
 wait_for_resting_pet
 
+# The source comment comes from the URL field even when the message contains another link.
+rm "$work/opened"
+location='https://forge.example/o/r/issues/32?a=1&b=2#issuecomment-30521'
+jq -n --arg location "$location" \
+    '{source:"forge-bot",title:"Review",severity:"warning",ttl_seconds:30,
+      body:"o/r\n\nPlease review https://example.invalid/other",url:$location}' |
+    curl -fsS -H 'Content-Type: application/json' -d @- "$api/v1/alerts" >/dev/null
+sleep .6
+"$work/click" 130 45 left
+sleep .3
+test "$(cat "$work/opened")" = "$location"
+wait_for_resting_pet
+
 "$work/click" 140 126 right
 sleep .4
 "$work/click" 140 107 left
