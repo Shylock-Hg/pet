@@ -414,3 +414,16 @@ The code is MIT. The bundled Roboto font is licensed under Apache-2.0; see
 under CC BY-NC-SA 4.0, are not part of the MIT-licensed source tree, and are
 published through the package registry; see
 [`pet-render/assets/gpt/NOTICE.md`](pet-render/assets/gpt/NOTICE.md).
+
+## Publishing pet-alert
+
+The Forgejo release workflow publishes only the standalone `pet-alert` crate.
+Set the `CRATES_TOKEN` Actions secret to a crates.io token with
+permission to publish `pet-alert`, including new crate creation on first use.
+
+Update `workspace.package.version` in `Cargo.toml` and commit the refreshed
+`Cargo.lock`. Tag that commit with `v` followed by the exact version and push
+the tag, for example `git tag v0.1.2 && git push origin v0.1.2`. The job checks
+the tag, tests both feature configurations and verifies the package before
+uploading. Once published, senders can use `pet-alert = "0.1.2"` in place of
+the Git dependency above.

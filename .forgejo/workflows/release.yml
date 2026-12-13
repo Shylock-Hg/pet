@@ -1,0 +1,48 @@
+name: Publish pet-alert
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          set -eu
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup toolchain install stable --profile minimal
+          fi
+      - name: Check release tag
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          set -eu
+          package=$(cargo +stable pkgid --locked -p pet-alert)
+          expected="refs/tags/v${package##*#}"
+          if [ "$RELEASE_REF" != "$expected" ]; then
+            echo "Expected $expected for pet-alert, got $RELEASE_REF" >&2
+            exit 1
+          fi
+      - name: Test sender and validation features
+        run: |
+          set -eu
+          cargo +stable test --locked -p pet-alert
+          cargo +stable test --locked -p pet-alert --all-features
+      - name: Verify package
+        run: cargo +stable publish --locked -p pet-alert --dry-run
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: |
+          set -eu
+          : "${CARGO_REGISTRY_TOKEN:?Set the CRATES_TOKEN Actions secret}"
+          cargo +stable publish --locked -p pet-alert
