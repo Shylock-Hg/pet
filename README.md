@@ -418,12 +418,12 @@ published through the package registry; see
 ## Publishing pet-alert
 
 The Forgejo release workflow publishes only the standalone `pet-alert` crate.
-Set the `CARGO_REGISTRY_TOKEN` Actions secret to a crates.io token with
+Set the `CRATES_TOKEN` Actions secret to a crates.io token with
 permission to publish `pet-alert`, including new crate creation on first use.
 
 Update `workspace.package.version` in `Cargo.toml` and commit the refreshed
 `Cargo.lock`. Tag that commit with `v` followed by the exact version and push
-the tag, for example `git tag v0.1.1 && git push origin v0.1.1`. The job checks
+the tag, for example `git tag v0.1.2 && git push origin v0.1.2`. The job checks
 the tag, tests both feature configurations and verifies the package before
-uploading. Once published, senders can use `pet-alert = "0.1.1"` in place of
+uploading. Once published, senders can use `pet-alert = "0.1.2"` in place of
 the Git dependency above.
