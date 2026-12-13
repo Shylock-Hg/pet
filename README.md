@@ -91,9 +91,22 @@ action menu. Use *Quit pet* to close the overlay. It never captures keyboard inp
 
 Clicking a linked bubble dismisses it immediately and asks the desktop to open
 the URL. A successful handoff can still be followed by a browser failure.
-Once the browser works again, right-click the pet and choose **Retry last link**.
-This retries only the last linked bubble you clicked in this desktop session.
-It leaves current alerts alone. Check for a delayed tab first to avoid duplicates.
+If `findmnt` reports no mount at `$XDG_RUNTIME_DIR/doc` and `xdg-mime` reports
+`com.google.Chrome.desktop` as the handler for the link's scheme, pet opens
+the URL directly with `flatpak run --no-documents-portal com.google.Chrome`.
+This avoids a second launch and leaves your default browser settings alone.
+Chrome started this way may lack access to files shared through the document
+portal. Restore the mount for normal file access.
+
+When systemd starts pet, pet asks the user manager to run the opener in
+a separate unit. This keeps pet's hardening in place while allowing Flatpak
+to start. The user manager needs the graphical session environment and a
+`systemd-run` version that supports `--expand-environment=no`.
+
+If no tab opened, right-click the pet and choose **Retry last link**.
+Pet checks the mount again and opens the last linked bubble you clicked in
+this desktop session. It leaves current alerts alone. Check for a delayed tab
+first to avoid duplicates.
 
 To copy an earlier URL while it remains in the session history, run
 
@@ -104,19 +117,53 @@ petctl history | jq -r '.alerts[] | select(.url != null) | [.title, .url] | join
 For Flatpak Chrome on KDE, check the HTTPS handler and the document portal
 in the affected desktop session. An active service alone does not confirm
 that the portal is mounted. Check for a mount at `$XDG_RUNTIME_DIR/doc`,
-then try the URL directly and check the journal after giving Chrome time to start.
+then test Flatpak startup without opening a tab.
 
 ```sh
 xdg-mime query default x-scheme-handler/https
 systemctl --user is-active xdg-document-portal.service
 findmnt --mountpoint "$XDG_RUNTIME_DIR/doc"
-xdg-open 'https://forgejo.shylockhg.me/shylock/pet/issues/38#issuecomment-30808'
+flatpak run --command=/usr/bin/true com.google.Chrome
 echo "$?"
 journalctl --user --since '1 minute ago' --grep='com[.]google[.]Chrome|bwrap'
 ```
 
-Even with exit status 0, a later `bwrap` error about a missing
-`doc/by-app/com.google.Chrome` path can prevent Chrome from starting.
+If the mount is missing and the journal shows a `bwrap` error about
+`doc/by-app/com.google.Chrome`, save work in sandboxed apps first. Restarting
+the document portal can interrupt file access. Leave pet running to keep the
+retry target.
+
+```sh
+systemctl --user restart xdg-document-portal.service
+findmnt --mountpoint "$XDG_RUNTIME_DIR/doc"
+flatpak run --command=/usr/bin/true com.google.Chrome
+echo "$?"
+```
+
+Check for a `fuse.portal` mount and exit status 0. Choose **Retry last link**
+once and confirm one new tab lands on the original comment, including the
+`#issuecomment-…` fragment. If the mount is still missing, inspect
+`journalctl --user -u xdg-document-portal.service -b` for startup errors.
+
+#### Check which desktop build is running
+
+For the default systemd user installation, compare all three hashes from the
+repository root. The version string alone can be identical across builds.
+
+```sh
+pid=$(systemctl --user show pet-desktop.service -p MainPID --value)
+sha256sum target/release/pet-desktop ~/.local/bin/pet-desktop "/proc/$pid/exe"
+```
+
+If the installed or running build is stale, save any needed links first.
+Restarting pet clears the remembered link. Update the default installation
+and repeat the hash check with the new PID.
+
+```sh
+cargo build --release -p pet-desktop -p petctl
+./contrib/install-user.sh desktop
+systemctl --user restart pet-desktop.service
+```
 
 ### No desktop session?
 
@@ -404,8 +451,10 @@ Run the daemon smoke test with `cargo build -p petd -p petctl` followed by
 uses Python 3.10+ and an isolated ALSA file sink to test a stalled log reader.
 
 For a virtual KWin session, build `pet-desktop` and run
-`scripts/test_xdg_edge.sh`. The script lists its prerequisites. With
-`rust-gdb`, run it again with `--redraw popup` and `--redraw layer` to queue
+`scripts/test_xdg_edge.sh`. The script lists its prerequisites. Add `--service`
+to test the shipped desktop unit's hardening and opener handoff with a
+running systemd user manager and recording launchers. With `rust-gdb`,
+run it again with `--redraw popup` and `--redraw layer` to queue
 a click during an alert change on each surface. Use `--redraw dismiss` to
 check that a click on the last disappearing bubble leaves a sleeping pet
 undisturbed and a fresh pet click wakes it.

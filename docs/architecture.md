@@ -166,11 +166,24 @@ the same alert ID or two without a bubble. It records the monotonic time
 of the second post and ignores touches at or before that time. Later
 animation frames keep the original cutoff.
 
-The Wayland frontend dismisses the alert immediately and tries `xdg-open`,
-`gio open`, then `sensible-browser` on a worker thread. It tries the next
-opener if a command fails to start or exits unsuccessfully. Exit 0 ends the
-attempt because the desktop may launch the browser asynchronously. Pet cannot
-observe whether a tab opens and an automatic retry could open duplicate tabs.
+The Wayland frontend dismisses the alert immediately. On each click or retry,
+a worker checks for the document portal mount with `findmnt`. If it is missing
+and `xdg-mime` identifies Flatpak Chrome as the scheme handler, the worker
+launches Chrome once with `--no-documents-portal`. Only the URL goes to the
+browser. The probes receive the mount path and scheme respectively.
+
+Otherwise the worker tries `xdg-open`, `gio open`, then `sensible-browser`.
+It tries the next opener if a command fails to start or exits unsuccessfully.
+Exit 0 ends the attempt because the desktop can launch the browser
+asynchronously. Pet cannot observe whether a tab opens and an automatic
+retry could open duplicate tabs.
+
+When `SYSTEMD_EXEC_PID` matches pet's PID, the worker runs each opener
+through `systemd-run --user`. Bubblewrap would otherwise inherit the desktop
+unit's restrictions, including when KDE launches it via `xdg-open`. The
+transient service disables argument expansion to preserve literal URLs and
+uses `ExitType=cgroup` to keep browser processes alive after the launcher
+exits. Only the worker waits for the result.
 
 Before starting the worker, the desktop remembers the exact URL returned by
 `dismiss_active` for a clicked bubble. Only another linked click replaces it.

@@ -2,6 +2,7 @@
 # Run from the repository root after cargo build -p pet-desktop.
 # Requires KWin, Spectacle, KWayland development files, a C++ compiler,
 # pkg-config, wayland-info, dbus-run-session, curl, jq and English Tesseract.
+# --service runs pet with the shipped hardening under a real systemd user manager.
 # The --redraw cases also require rust-gdb with Python.
 set -euo pipefail
 
@@ -9,7 +10,13 @@ if [[ ${1:-} != --session ]]; then
     exec dbus-run-session -- bash "$0" --session "$@"
 fi
 
-work=$(mktemp -d)
+if [[ ${2:-} == --service ]]; then
+    # PrivateTmp isolates /tmp. Keep the test sockets and recorders visible.
+    manager_bus="unix:path=$XDG_RUNTIME_DIR/bus"
+    work=$(mktemp -d "$XDG_RUNTIME_DIR/pet-test.XXXXXXXX")
+else
+    work=$(mktemp -d)
+fi
 pet=
 kwin=
 cleanup() {
@@ -85,15 +92,44 @@ done
 cat > "$work/xdg-open" <<'EOF'
 #!/bin/sh
 [ "$#" -eq 1 ] || exit 1
+XDG_RUNTIME_DIR=$(dirname "$0")
+if [ -e "$XDG_RUNTIME_DIR/service" ]; then
+    [ "$SYSTEMD_EXEC_PID" = "$$" ] || exit 1
+fi
 printf '%s\n' "$1" >> "$XDG_RUNTIME_DIR/opened"
 if [ -e "$XDG_RUNTIME_DIR/simulate-failure" ]; then
     (sleep .2; touch "$XDG_RUNTIME_DIR/browser-failed") &
 fi
 exit 0
 EOF
+# Keep the launchers and handler lookup inside this test session.
+cat > "$work/xdg-mime" <<'EOF'
+#!/bin/sh
+[ "$*" = "query default x-scheme-handler/https" ] || exit 1
+if [ -e "$XDG_RUNTIME_DIR/chrome" ]; then
+    echo com.google.Chrome.desktop
+else
+    echo other.desktop
+fi
+EOF
+cat > "$work/findmnt" <<'EOF'
+#!/bin/sh
+[ "$1" = --mountpoint ] && [ "$2" = "$XDG_RUNTIME_DIR/doc" ] || exit 2
+[ -e "$XDG_RUNTIME_DIR/mounted" ]
+EOF
+cat > "$work/flatpak" <<'EOF'
+#!/bin/sh
+work=$(dirname "$0")
+if [ -e "$work/service" ]; then
+    # The recorder must be the main process of a separate transient unit.
+    [ "$SYSTEMD_EXEC_PID" = "$$" ] || exit 1
+fi
+printf '%s\n' "$@" >> "$work/flatpak-args"
+EOF
+chmod +x "$work/xdg-mime" "$work/findmnt" "$work/flatpak"
 cat > "$work/gio" <<'EOF'
 #!/bin/sh
-touch "$XDG_RUNTIME_DIR/fallback"
+touch "$(dirname "$0")/fallback"
 exit 1
 EOF
 chmod +x "$work/xdg-open" "$work/gio"
@@ -176,9 +212,31 @@ EOF
     exit
 fi
 
-PATH="$work:$PATH" WAYLAND_DEBUG=1 target/debug/pet-desktop --no-layer-shell --scale 1 --state "$work/pet.json" \
-    --no-sound --listen 127.0.0.1:0 >"$work/app" 2>"$work/protocol" &
-pet=$!
+desktop=("$PWD/target/debug/pet-desktop" --no-layer-shell --scale 1 --state "$work/pet.json"
+    --no-sound --listen 127.0.0.1:0)
+if [[ ${2:-} == --service ]]; then
+    touch "$work/service"
+    properties=()
+    while IFS= read -r setting; do
+        properties+=("--property=$setting")
+    done < <(sed -n '/^NoNewPrivileges=/,/^UMask=/p' contrib/pet-desktop.user.service)
+    DBUS_SESSION_BUS_ADDRESS="$manager_bus" systemd-run --user --wait --pipe --collect \
+        --expand-environment=no "${properties[@]}" --setenv="PATH=$work:$PATH" \
+        --setenv=WAYLAND_DEBUG=1 --setenv=WAYLAND_DISPLAY --setenv=XDG_RUNTIME_DIR \
+        --setenv=XDG_CONFIG_HOME --setenv=DBUS_SESSION_BUS_ADDRESS \
+        /bin/sh -c 'echo $$ > "$XDG_RUNTIME_DIR/pid"; exec "$@"' sh "${desktop[@]}" \
+        >"$work/app" 2>"$work/protocol" &
+    runner=$!
+    for attempt in {1..50}; do
+        if [[ -s "$work/pid" ]]; then break; fi
+        sleep .1
+    done
+    pet=$(cat "$work/pid")
+else
+    PATH="$work:$PATH" WAYLAND_DEBUG=1 "${desktop[@]}" >"$work/app" 2>"$work/protocol" &
+    runner=$!
+    pet=$runner
+fi
 
 wait_for_resting_pet() {
     for attempt in {1..50}; do
@@ -196,7 +254,7 @@ wait_for_resting_pet() {
     return 1
 }
 
-wait_for_resting_pet
+wait_for_resting_pet || { tail "$work/protocol"; exit 1; }
 api=$(awk '/alert API at/ {print $NF}' "$work/app")
 curl -fsS -H 'Content-Type: application/json' -d '{"title":"Build finished","body":"Passed"}' \
     "$api/v1/alerts" >/dev/null
@@ -225,6 +283,7 @@ curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Second"]'
 "$work/click" 130 45 left
 sleep .3
 test "$(cat "$work/opened")" = 'https://example.invalid/second'
+test ! -e "$work/flatpak-args"
 wait_for_resting_pet
 
 # The source comment comes from the URL field even when the message contains another link.
@@ -241,17 +300,20 @@ check_handoff() {
     test ! -e "$work/fallback"
     curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" '.alerts == [$queued]'
 }
-location='https://forge.example/o/r/issues/32?a=1&b=2#issuecomment-30521'
-jq -n --arg location "$location" \
-    '{source:"forge-bot",title:"Review",severity:"warning",ttl_seconds:30,
-      body:"o/r\n\nPlease review https://example.invalid/other",url:$location}' |
-    curl -fsS -H 'Content-Type: application/json' -d @- "$api/v1/alerts" >/dev/null
-curl -fsS -H 'Content-Type: application/json' \
-    -d '{"title":"Queued","url":"https://example.invalid/queued","ttl_seconds":30}' \
-    "$api/v1/alerts" >/dev/null
-queued=$(curl -fsS "$api/v1/alerts" | jq -ce '.alerts[] | select(.title == "Queued")')
-sleep .6
-"$work/click" 130 45 left
+location='https://forge.example/o/r/issues/32?a=$USER&b=%20#issuecomment-30521'
+click_review_alert() {
+    jq -n --arg location "$location" \
+        '{source:"forge-bot",title:"Review",severity:"warning",ttl_seconds:30,
+          body:"o/r\n\nPlease review https://example.invalid/other",url:$location}' |
+        curl -fsS -H 'Content-Type: application/json' -d @- "$api/v1/alerts" >/dev/null
+    curl -fsS -H 'Content-Type: application/json' \
+        -d '{"title":"Queued","url":"https://example.invalid/queued","ttl_seconds":30}' \
+        "$api/v1/alerts" >/dev/null
+    queued=$(curl -fsS "$api/v1/alerts" | jq -ce '.alerts[] | select(.title == "Queued")')
+    sleep .6
+    "$work/click" 130 45 left
+}
+click_review_alert
 check_handoff
 history=$(curl -fsS "$api/v1/alerts/history")
 jq -e --arg location "$location" '.alerts[-1].url == $location' <<< "$history"
@@ -264,6 +326,32 @@ test "$(curl -fsS "$api/v1/alerts/history")" = "$history"
 curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
 wait_for_resting_pet
 
+# With the Chrome portal missing, the first click must reach Chrome directly.
+# Restoring the mount switches an explicit retry back to the desktop opener.
+rm "$work/opened" "$work/simulate-failure"
+touch "$work/chrome"
+click_review_alert
+sleep .4
+printf '%s\n' run --no-documents-portal com.google.Chrome "$location" > "$work/expected"
+cmp "$work/expected" "$work/flatpak-args"
+test ! -e "$work/opened"
+history=$(curl -fsS "$api/v1/alerts/history")
+jq -e --arg location "$location" '.alerts[-1].url == $location' <<< "$history"
+curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" '.alerts == [$queued]'
+
+touch "$work/mounted"
+"$work/click" 140 126 right
+sleep .4
+"$work/click" 140 80 left
+sleep .4
+cmp "$work/expected" "$work/flatpak-args"
+printf '%s\n' "$location" | cmp - "$work/opened"
+test ! -e "$work/fallback"
+test "$(curl -fsS "$api/v1/alerts/history")" = "$history"
+curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" '.alerts == [$queued]'
+curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
+wait_for_resting_pet
+
 "$work/click" 140 126 right
 sleep .4
 "$work/click" 140 107 left
@@ -273,6 +361,6 @@ wait_for_resting_pet
 
 # An ordinary service stop should persist even before the first checkpoint.
 kill -TERM "$pet"
-wait "$pet"
+wait "$runner"
 pet=
 jq -e '.last_action == "feed"' "$work/pet.json"
