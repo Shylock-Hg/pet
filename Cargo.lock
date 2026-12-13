@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "pet-alert"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "pet-android"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "pet-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alsa",
  "ndk",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "pet-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pet-alert",
  "pet-core",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "pet-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pet-alert",
  "serde",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "pet-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ctrlc",
  "pet-audio",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "pet-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fontdue",
  "image-webp",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "pet-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pet-core",
  "serde",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "petctl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pet-alert",
  "pet-client",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "petd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ctrlc",
  "pet-audio",
