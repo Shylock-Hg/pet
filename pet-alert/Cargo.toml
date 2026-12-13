@@ -1,0 +1,19 @@
+[package]
+name = "pet-alert"
+description = "Shared request and response types for pet alerts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+validation = ["dep:thiserror", "dep:uuid"]
+
+[dependencies]
+serde.workspace = true
+thiserror = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

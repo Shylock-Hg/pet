@@ -153,6 +153,26 @@ only listens on loopback by default, but CORS is enabled for convenience; use
 
 See [docs/protocol.md](docs/protocol.md) for full examples and response codes.
 
+### Rust senders
+
+Add `pet-alert` and `serde_json` to your sender's dependencies to build the
+JSON body for `POST /v1/alerts` without pulling in the pet model or HTTP client.
+
+```toml
+[dependencies]
+pet-alert = { git = "https://forgejo.shylockhg.me/shylock/pet.git" }
+serde_json = "1"
+```
+
+```rust
+use pet_alert::{AlertRequest, Severity};
+
+let request = AlertRequest::info("Build finished", "All tests passed")
+    .with_severity(Severity::Success)
+    .with_source("ci");
+let body = serde_json::to_vec(&request)?;
+```
+
 ## Alert sounds
 
 New alerts ring a synthesised chime repeatedly for up to 30 seconds, or until
@@ -329,6 +349,7 @@ MIT-licensed code. See
 
 | Crate | Responsibility |
 | --- | --- |
+| `pet-alert` | alert request and response types, severity, optional validation |
 | `pet-core` | pet model, moods, actions, alert queue, persistence |
 | `pet-audio` | alert chime synthesis + native ALSA/AAudio playback |
 | `pet-render` | deterministic tiny-skia animation/alert renderer |

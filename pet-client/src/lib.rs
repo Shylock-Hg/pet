@@ -1,6 +1,7 @@
 //! Dependency-light client for the local pet alert API.
 
-use pet_core::{Action, AlertRequest, DEFAULT_LISTEN_ADDR};
+use pet_alert::AlertRequest;
+use pet_core::{Action, DEFAULT_LISTEN_ADDR};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};

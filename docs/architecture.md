@@ -32,7 +32,11 @@
 
 ### One model, several frontends
 
-`pet-core` has no platform code. It owns `Pet`, `Mood`, `Action`, `Alert`,
+`pet-alert` defines `AlertRequest`, `Severity`, and `Alert`. Senders only need
+Serde by default. `pet-core` enables the `validation` feature for request
+validation and UUID assignment and re-exports the alert types.
+
+`pet-core` has no platform code. It owns `Pet`, `Mood`, `Action`,
 `AlertCenter`, persistence, and time helpers. The desktop app, Android app, and
 daemon all drive the same model. This is what keeps the pet's behaviour
 consistent and makes the model easy to unit-test without a display server.
@@ -196,8 +200,9 @@ layers are ready for that next step.
 
 ## Testing strategy
 
-- `pet-core`: time simulation, clamping, moods, levels, action aliases, alert
-  validation/expiry/queue bounds, URL validation, persistence round-trips.
+- `pet-alert` tests cover JSON compatibility, text and URL validation, and TTL limits.
+- `pet-core` tests cover time simulation, clamping, moods, levels, action aliases,
+  alert expiry and queue bounds, and persistence round-trips.
 - `pet-render`: dimensions, scale validation, transparency, deterministic
   frames, alert changes, link rows and hit-testing, long-text wrapping, every
   species/severity.

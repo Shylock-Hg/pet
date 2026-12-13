@@ -693,6 +693,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pet-alert"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "pet-android"
 version = "0.1.0"
 dependencies = [
@@ -723,6 +733,7 @@ dependencies = [
 name = "pet-client"
 version = "0.1.0"
 dependencies = [
+ "pet-alert",
  "pet-core",
  "pet-server",
  "serde_json",
@@ -733,9 +744,9 @@ dependencies = [
 name = "pet-core"
 version = "0.1.0"
 dependencies = [
+ "pet-alert",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -778,6 +789,7 @@ dependencies = [
 name = "petctl"
 version = "0.1.0"
 dependencies = [
+ "pet-alert",
  "pet-client",
  "pet-core",
  "pet-server",

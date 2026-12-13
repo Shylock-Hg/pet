@@ -1,6 +1,6 @@
 [package]
 name = "pet-core"
-description = "Platform-independent virtual pet model and alert protocol"
+description = "Platform-independent virtual pet model"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,5 +10,5 @@ repository.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
+pet-alert = { workspace = true, features = ["validation"] }
 uuid.workspace = true

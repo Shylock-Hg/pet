@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+pet-alert.workspace = true
 pet-client.workspace = true
 pet-core.workspace = true
 serde_json.workspace = true

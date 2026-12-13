@@ -1,5 +1,6 @@
+use pet_alert::{AlertRequest, Severity};
 use pet_client::{Client, ClientError};
-use pet_core::{Action, AlertRequest, Severity};
+use pet_core::Action;
 use serde_json::Value;
 use std::io::Read;
 
