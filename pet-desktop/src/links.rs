@@ -44,6 +44,20 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     #[test]
+    fn successful_handoff_sends_one_complete_argument_once() {
+        let url = "https://forge.example/o/r/issues/38?a=1&b=2#issuecomment-30808";
+        let mut calls = 0;
+        try_openers(url, |command| {
+            calls += 1;
+            assert_eq!(command.get_program(), "xdg-open");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), [url]);
+            Ok(ExitStatus::from_raw(0))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn failed_exit_retries_with_full_comment_url_and_stops_on_success() {
         let url = "https://forge.example/o/r/issues/28?a=1&b=2#issuecomment-29619";
         let mut calls = Vec::new();

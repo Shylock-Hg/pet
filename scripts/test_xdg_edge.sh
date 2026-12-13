@@ -84,9 +84,20 @@ for attempt in {1..50}; do
 done
 cat > "$work/xdg-open" <<'EOF'
 #!/bin/sh
-echo "$1" >> "$XDG_RUNTIME_DIR/opened"
+[ "$#" -eq 1 ] || exit 1
+printf '%s\n' "$1" >> "$XDG_RUNTIME_DIR/opened"
+if [ -e "$XDG_RUNTIME_DIR/simulate-failure" ]; then
+    (sleep .2; touch "$XDG_RUNTIME_DIR/browser-failed") &
+fi
+exit 0
 EOF
-chmod +x "$work/xdg-open"
+cat > "$work/gio" <<'EOF'
+#!/bin/sh
+touch "$XDG_RUNTIME_DIR/fallback"
+exit 1
+EOF
+chmod +x "$work/xdg-open" "$work/gio"
+ln -s gio "$work/sensible-browser"
 
 if [[ ${2:-} == --redraw ]]; then
     case ${3:-} in
@@ -218,15 +229,39 @@ wait_for_resting_pet
 
 # The source comment comes from the URL field even when the message contains another link.
 rm "$work/opened"
+touch "$work/simulate-failure"
+check_handoff() {
+    for attempt in {1..50}; do
+        if [[ -e "$work/browser-failed" ]]; then break; fi
+        sleep .1
+    done
+    rm "$work/browser-failed"
+    printf '%s\n' "$location" >> "$work/expected"
+    cmp "$work/expected" "$work/opened"
+    test ! -e "$work/fallback"
+    curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" '.alerts == [$queued]'
+}
 location='https://forge.example/o/r/issues/32?a=1&b=2#issuecomment-30521'
 jq -n --arg location "$location" \
     '{source:"forge-bot",title:"Review",severity:"warning",ttl_seconds:30,
       body:"o/r\n\nPlease review https://example.invalid/other",url:$location}' |
     curl -fsS -H 'Content-Type: application/json' -d @- "$api/v1/alerts" >/dev/null
+curl -fsS -H 'Content-Type: application/json' \
+    -d '{"title":"Queued","url":"https://example.invalid/queued","ttl_seconds":30}' \
+    "$api/v1/alerts" >/dev/null
+queued=$(curl -fsS "$api/v1/alerts" | jq -ce '.alerts[] | select(.title == "Queued")')
 sleep .6
 "$work/click" 130 45 left
-sleep .3
-test "$(cat "$work/opened")" = "$location"
+check_handoff
+history=$(curl -fsS "$api/v1/alerts/history")
+jq -e --arg location "$location" '.alerts[-1].url == $location' <<< "$history"
+
+"$work/click" 140 126 right
+sleep .4
+"$work/click" 140 80 left  # Retry last link
+check_handoff
+test "$(curl -fsS "$api/v1/alerts/history")" = "$history"
+curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
 wait_for_resting_pet
 
 "$work/click" 140 126 right

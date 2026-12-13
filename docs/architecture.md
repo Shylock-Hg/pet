@@ -168,7 +168,17 @@ animation frames keep the original cutoff.
 
 The Wayland frontend dismisses the alert immediately and tries `xdg-open`,
 `gio open`, then `sensible-browser` on a worker thread. It tries the next
-opener if a command fails to start or exits unsuccessfully.
+opener if a command fails to start or exits unsuccessfully. Exit 0 ends the
+attempt because the desktop may launch the browser asynchronously. Pet cannot
+observe whether a tab opens and an automatic retry could open duplicate tabs.
+
+Before starting the worker, the desktop remembers the exact URL returned by
+`dismiss_active` for a clicked bubble. Only another linked click replaces it.
+**Retry last link** appears while this in-memory target exists and starts the
+same worker without touching the alert queue or history. The target disappears
+when the desktop process exits. See [link recovery](../README.md#if-clicking-a-bubble-opens-no-tab)
+for copying URLs from session history and diagnosing a missing portal mount.
+
 Android launches the system browser through an `ACTION_VIEW` `Intent` on the
 Java main thread; the existing JNI dependency is used directly and no Kotlin or
 Java source is added. A click without a URL keeps the original dismiss-only

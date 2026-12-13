@@ -56,7 +56,8 @@ use std::time::Duration;
 
 const APP_ID: &str = "me.shylock.Pet";
 const MENU_TITLE: &str = "What should we do?";
-const MENU_ITEMS: [&str; 9] = [
+const MENU_ITEMS: [&str; 10] = [
+    "Retry last link",
     "Feed",
     "Play",
     "Cuddle",
@@ -76,7 +77,6 @@ const MENU_ACTIONS: [Action; 7] = [
     Action::Clean,
     Action::Dance,
 ];
-const MENU_SEPARATOR_BEFORE: usize = 7;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 
@@ -346,6 +346,50 @@ fn clamp_layer_margin(
     (margin.0.clamp(0, max_right), margin.1.clamp(0, max_bottom))
 }
 
+#[derive(Default)]
+struct LastLink(Option<String>);
+
+impl LastLink {
+    fn click(&mut self, service: &Service, id: &str, now: u64) -> Option<&str> {
+        let url = service.dismiss_active(id, now)?.url?;
+        Some(self.0.insert(url))
+    }
+
+    // The optional first row shifts both the separator and the action indices.
+    fn first_row(&self) -> usize {
+        usize::from(self.0.is_none())
+    }
+
+    fn menu(&self, open: OpenMenu) -> Menu<'static> {
+        let items = &MENU_ITEMS[self.first_row()..];
+        Menu {
+            title: MENU_TITLE,
+            items,
+            separator_before: Some(items.len() - 2),
+            hovered: open.hovered,
+            origin: open.origin,
+        }
+    }
+
+    fn choice(&self, index: usize) -> Option<MenuChoice<'_>> {
+        match index.checked_add(self.first_row())? {
+            0 => self.0.as_deref().map(MenuChoice::Retry),
+            row @ 1..=7 => Some(MenuChoice::Interact(MENU_ACTIONS[row - 1])),
+            8 => Some(MenuChoice::DismissAll),
+            9 => Some(MenuChoice::Quit),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum MenuChoice<'a> {
+    Retry(&'a str),
+    Interact(Action),
+    DismissAll,
+    Quit,
+}
+
 #[derive(Clone, Copy)]
 struct OpenMenu {
     origin: (f32, f32),
@@ -386,6 +430,7 @@ struct App {
     layer_margin: (i32, i32),
     output: Option<wl_output::WlOutput>,
     menu: Option<OpenMenu>,
+    last_link: LastLink,
     last_tap_ms: u64,
     state_file: PathBuf,
     persist: bool,
@@ -482,20 +527,11 @@ impl App {
             layer_margin: (24, 24),
             output: None,
             menu: None,
+            last_link: LastLink::default(),
             last_tap_ms: 0,
             state_file: options.state_file.clone(),
             persist: options.persist,
         })
-    }
-
-    fn menu(&self, open: OpenMenu) -> Menu<'static> {
-        Menu {
-            title: MENU_TITLE,
-            items: &MENU_ITEMS,
-            separator_before: Some(MENU_SEPARATOR_BEFORE),
-            hovered: open.hovered,
-            origin: open.origin,
-        }
     }
 
     /// Maximum layer-shell margins that keep the whole surface on the output.
@@ -590,15 +626,16 @@ impl App {
 
     fn choose_menu(&mut self, index: usize) {
         let now = unix_millis();
-        match index {
-            0..=6 => {
-                self.service.interact(MENU_ACTIONS[index], now);
+        match self.last_link.choice(index) {
+            Some(MenuChoice::Retry(url)) => links::open_url(url),
+            Some(MenuChoice::Interact(action)) => {
+                self.service.interact(action, now);
             }
-            7 => {
+            Some(MenuChoice::DismissAll) => {
                 self.service.clear_alerts(now);
             }
-            8 => self.exit = true,
-            _ => {}
+            Some(MenuChoice::Quit) => self.exit = true,
+            None => {}
         }
         self.menu = None;
         self.needs_draw = true;
@@ -671,7 +708,7 @@ impl App {
             alerts: &state.alerts,
             now_ms: now,
         };
-        let menu = self.menu.map(|open| self.menu(open));
+        let menu = self.menu.map(|open| self.last_link.menu(open));
         let expanded = menu.is_some() || !scene.alerts.is_empty();
         let pet_size = self.renderer.desktop_pet_size();
         let (frame, size) = match &self.shell {
@@ -1076,7 +1113,7 @@ impl PointerHandler for App {
             let menu_hit = self
                 .menu
                 .filter(|_| controls_surface)
-                .and_then(|open| self.renderer.menu_hit(&self.menu(open), x, y));
+                .and_then(|open| self.renderer.menu_hit(&self.last_link.menu(open), x, y));
             match event.kind {
                 PointerEventKind::Motion { .. } => {
                     if let Some(mut open) = self.menu {
@@ -1135,10 +1172,8 @@ impl PointerHandler for App {
                         continue;
                     }
                     if let Some(id) = self.alert_input.hit(x, y).filter(|_| controls_surface) {
-                        if let Some(alert) = self.service.dismiss_active(id, now) {
-                            if let Some(url) = alert.url.as_deref() {
-                                links::open_url(url);
-                            }
+                        if let Some(url) = self.last_link.click(&self.service, id, now) {
+                            links::open_url(url);
                         }
                         self.needs_draw = true;
                         continue;
@@ -1251,15 +1286,82 @@ fn print_help() {
          \n\
          Drag the pet with the left mouse button to move it, click to cuddle,\n\
          double-click to feed, click a bubble to dismiss it, and right-click for\n\
-         the full action menu. A bubble with a URL opens it in your browser when\n\
-         clicked. The pet never captures keyboard input; use the 'Quit pet' menu\n\
+         the action menu. Clicking a linked bubble asks the desktop to open it.\n\
+         If no tab appears, choose 'Retry last link' or copy an earlier URL\n\
+         from 'petctl history'. Retry remembers the last link until pet exits.\n\
+         The pet never captures keyboard input. Use the 'Quit pet' menu\n\
          entry to close it.\n"
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_layer_margin, input_rects};
+    use super::{
+        clamp_layer_margin, input_rects, LastLink, MenuChoice, OpenMenu, Service, MENU_ACTIONS,
+    };
+    use pet_core::AlertRequest;
+
+    #[test]
+    fn menu_rows_match_choices_with_and_without_a_link() {
+        for url in [None, Some("https://example.org")] {
+            let link = LastLink(url.map(String::from));
+            let menu = link.menu(OpenMenu {
+                origin: (0., 0.),
+                hovered: None,
+            });
+            let offset = usize::from(url.is_some());
+            if let Some(url) = url {
+                assert_eq!(menu.items[0], "Retry last link");
+                assert_eq!(link.choice(0), Some(MenuChoice::Retry(url)));
+            }
+            assert_eq!(menu.items[offset], "Feed");
+            for (i, action) in MENU_ACTIONS.into_iter().enumerate() {
+                assert_eq!(link.choice(offset + i), Some(MenuChoice::Interact(action)));
+            }
+            let end = offset + MENU_ACTIONS.len();
+            assert_eq!(menu.separator_before, Some(end));
+            assert_eq!(&menu.items[end..], ["Dismiss all alerts", "Quit pet"]);
+            assert_eq!(link.choice(end), Some(MenuChoice::DismissAll));
+            assert_eq!(link.choice(end + 1), Some(MenuChoice::Quit));
+            assert_eq!(link.choice(end + 2), None);
+        }
+    }
+
+    #[test]
+    fn only_clicking_an_active_link_replaces_the_retry_target() {
+        let service = Service::default_pet();
+        let mut link = LastLink::default();
+        let push = |url: Option<&str>, now| {
+            service
+                .push_alert(
+                    AlertRequest {
+                        url: url.map(String::from),
+                        ..AlertRequest::info("Review", "https://example.org/body")
+                    },
+                    now,
+                )
+                .unwrap()
+        };
+        let first = push(Some("https://example.org/?a=1&b=2#comment"), 0);
+        assert_eq!(link.click(&service, &first.id, 1), first.url.as_deref());
+        assert_eq!(link.click(&service, &push(None, 2).id, 2), None);
+        let other = Some("https://example.org/other");
+        let api = push(other, 3);
+        assert!(service.dismiss_alert(&api.id, 3));
+        push(other, 4);
+        assert_eq!(service.clear_alerts(4), 1);
+        let expired = push(other, 5);
+        assert_eq!(
+            link.click(&service, &expired.id, expired.expires_at_ms),
+            None
+        );
+        let now = expired.expires_at_ms + 1;
+        let next = push(other, now);
+        assert_eq!(link.click(&service, &first.id, now), None);
+        assert_eq!(link.0, first.url);
+        assert_eq!(link.click(&service, &next.id, now + 1), other);
+        assert_eq!(link.0.as_deref(), other);
+    }
 
     #[test]
     fn input_region_covers_visible_tiles_only() {

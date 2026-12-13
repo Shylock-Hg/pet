@@ -85,10 +85,38 @@ cargo run -p petctl -- interact cuddle
 
 Drag the pet with the left mouse button to move it, click to cuddle, and
 double-click to feed. Click a bubble to dismiss it, and right-click for the
-action menu. If a bubble has a URL, clicking it also opens the link in your
-default browser (using `xdg-open`, `gio open`, or `sensible-browser`). The pet
-is a passive overlay and never captures keyboard input; use the *Quit pet* entry
-in its menu to close it.
+action menu. Use *Quit pet* to close the overlay. It never captures keyboard input.
+
+### If clicking a bubble opens no tab
+
+Clicking a linked bubble dismisses it immediately and asks the desktop to open
+the URL. A successful handoff can still be followed by a browser failure.
+Once the browser works again, right-click the pet and choose **Retry last link**.
+This retries only the last linked bubble you clicked in this desktop session.
+It leaves current alerts alone. Check for a delayed tab first to avoid duplicates.
+
+To copy an earlier URL while it remains in the session history, run
+
+```sh
+petctl history | jq -r '.alerts[] | select(.url != null) | [.title, .url] | join("\t")'
+```
+
+For Flatpak Chrome on KDE, check the HTTPS handler and the document portal
+in the affected desktop session. An active service alone does not confirm
+that the portal is mounted. Check for a mount at `$XDG_RUNTIME_DIR/doc`,
+then try the URL directly and check the journal after giving Chrome time to start.
+
+```sh
+xdg-mime query default x-scheme-handler/https
+systemctl --user is-active xdg-document-portal.service
+findmnt --mountpoint "$XDG_RUNTIME_DIR/doc"
+xdg-open 'https://forgejo.shylockhg.me/shylock/pet/issues/38#issuecomment-30808'
+echo "$?"
+journalctl --user --since '1 minute ago' --grep='com[.]google[.]Chrome|bwrap'
+```
+
+Even with exit status 0, a later `bwrap` error about a missing
+`doc/by-app/com.google.Chrome` path can prevent Chrome from starting.
 
 ### No desktop session?
 
