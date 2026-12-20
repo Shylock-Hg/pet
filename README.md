@@ -4,6 +4,9 @@ A small desktop virtual pet written in Rust. It lives on a Wayland desktop in
 a transparent, always-on-top `wlr-layer-shell` surface, reacts to clicks, and can
 show alerts sent by any local program over a tiny HTTP API.
 
+[Watch the 40-second demo on Bilibili](https://www.bilibili.com/video/BV1rCUxzUEsM/)
+(in Chinese) · [跟着视频试一试](docs/intro.zh-CN.md)
+
 ![The pet showing a build-finished alert](https://forgejo.shylockhg.me/api/packages/shylock/generic/pet-gpt-animations/gpt-2/preview.gif)
 
 ## What works today
