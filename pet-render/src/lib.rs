@@ -247,6 +247,34 @@ impl Renderer {
         )
     }
 
+    /// Compare against the pose actually rendered. Sampling the clip's own
+    /// timeline avoids accumulating timer rounding or compositor delays.
+    pub fn desktop_pet_due(&self, scene: &Scene<'_>, last_draw_ms: u64) -> bool {
+        // Vector motion and cross-fades also change between sprite frames.
+        let effects_due = scene.now_ms / 33 != last_draw_ms / 33;
+        let Some((animation, index)) = self.scene_animation(scene) else {
+            return effects_due;
+        };
+        let cache = self.sprite_cache.borrow();
+        let Some(cached) = cache.as_ref() else {
+            return true;
+        };
+        cached.clip != animation.clip()
+            || cached.index != index
+            || (effects_due && cached.previous.is_some())
+    }
+
+    /// The controls may be visible on a separate surface while the pet is
+    /// covered. Sample the bubble transition and update its age independently.
+    pub fn desktop_controls_due(&self, scene: &Scene<'_>, last_draw_ms: u64) -> bool {
+        let now = scene.now_ms;
+        now / 33 != last_draw_ms / 33
+            && scene.alerts.first().is_some_and(|alert| {
+                bubble_appearance(alert, now) != bubble_appearance(alert, last_draw_ms)
+                    || alert.age_ms(now) / 1_000 != alert.age_ms(last_draw_ms) / 1_000
+            })
+    }
+
     /// Place the animation at the bottom right of the canvas so the desktop
     /// can crop to the sprite and expand up and left for alerts and menus.
     pub fn render_desktop(&self, scene: &Scene<'_>, menu: Option<&Menu<'_>>) -> Frame {
@@ -1845,6 +1873,64 @@ mod tests {
             now_ms: 1_000,
         });
         assert_ne!(plain_frame.pixels, linked_frame.pixels);
+    }
+
+    #[test]
+    fn desktop_redraws_follow_clip_frames_and_cross_fades() {
+        if Animation::load(Clip::Idle).is_none() || Animation::load(Clip::Dance).is_none() {
+            return;
+        }
+        let renderer = Renderer::new(1.0).unwrap();
+        let mut pet = pet();
+        let mut scene = Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 1_000,
+        };
+        renderer.render_desktop_pet(&scene);
+        scene.now_ms += 83;
+        assert!(!renderer.desktop_pet_due(&scene, 1_000));
+        scene.now_ms += 1;
+        assert!(renderer.desktop_pet_due(&scene, 1_000));
+
+        // Action frames use the action's own start time. While fading, the
+        // blend changes even between two samples of the same sprite frame.
+        pet.apply(Action::Dance, 1_111);
+        let mut scene = Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 1_111,
+        };
+        renderer.render_desktop_pet(&scene);
+        scene.now_ms += 33;
+        assert!(renderer.desktop_pet_due(&scene, 1_111));
+        scene.now_ms = 1_111 + SPRITE_CROSSFADE_MS;
+        renderer.render_desktop_pet(&scene);
+        scene.now_ms = 1_111 + 249;
+        assert!(!renderer.desktop_pet_due(&scene, 1_111 + SPRITE_CROSSFADE_MS));
+        scene.now_ms += 1;
+        assert!(renderer.desktop_pet_due(&scene, 1_111 + SPRITE_CROSSFADE_MS));
+    }
+
+    #[test]
+    fn bubble_motion_redraws_between_sprite_frames() {
+        let renderer = Renderer::new(1.0).unwrap();
+        let mut scene = Scene {
+            pet: &pet(),
+            alerts: &[alert("Hello", "")],
+            now_ms: 0,
+        };
+        renderer.render_desktop(&scene, None);
+        scene.now_ms = 33;
+        assert!(renderer.desktop_controls_due(&scene, 0));
+        scene.now_ms = 179;
+        renderer.render_desktop(&scene, None);
+        scene.now_ms += 33;
+        assert!(renderer.desktop_controls_due(&scene, 179));
+        scene.now_ms = 500;
+        assert!(!renderer.desktop_controls_due(&scene, 212));
+        scene.now_ms = 1_000;
+        assert!(renderer.desktop_controls_due(&scene, 212));
     }
 
     #[test]

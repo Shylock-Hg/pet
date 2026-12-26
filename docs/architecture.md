@@ -88,6 +88,15 @@ keystrokes meant for the application underneath it. It is a passive overlay;
 close it with the *Quit pet* menu entry. Pointer input is still used for clicks
 and the action menu, and no keyboard or `libxkbcommon` code is linked.
 
+Each surface keeps at most one animation callback outstanding. When the
+compositor withholds it, animation pauses on that surface. Input and alert
+changes can still commit a buffer without another animation callback.
+Once the pet's callback arrives, the renderer samples the current clip and
+redraws when its frame changes. Cross-fades, bubble motion and procedural
+artwork update at about 30 fps. Before replacing a surface, the client releases its pending
+callback locally so the compositor can recycle its ID even without a `done`
+event.
+
 If layer shell is unavailable (a compositor without the protocol, or
 `--no-layer-shell`), the app falls back to a normal undecorated `xdg-shell`
 window and prints a notice. The pet remains functional but cannot be guaranteed
@@ -103,7 +112,9 @@ remains a click and triggers the usual cuddle/feed action.
 At 1× scale the resting desktop surface is 280×252, the size of the animation
 frame. The layer surface expands up and left for alerts and the action menu.
 The xdg-shell fallback keeps the pet at its resting size and draws controls
-in a popup that the compositor can slide into view at screen edges.
+in a popup that the compositor can slide into view at screen edges. The popup
+uses its own frame callback and draw time so the bubble can finish fading in
+and update its age while another window covers the pet.
 Wayland's input region follows the rendered content in small tiles so the
 surrounding transparent space passes pointer events through.
 
@@ -236,5 +247,9 @@ layers are ready for that next step.
   unconfirmed ringtones, cancellation, native playback bindings, and
   silent/disabled notifier behaviour.
 - `pet-client`: end-to-end client against an ephemeral server.
+- Run `python3 scripts/test_wayland_frames.py` after a release build with the
+  animation packs to check 12 fps playback, hidden surfaces, monitor changes
+  and object ID reuse on a private test compositor. The same script checks
+  popup opacity with the pet covered, with and without `wp_presentation`.
 - Manual/smoke: desktop app under Xvfb, Android `cargo check` for the target,
   and `petd` + `petctl` end-to-end including persistence on Ctrl-C.

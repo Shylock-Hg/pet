@@ -1,6 +1,6 @@
 //! Keep presses queued during a redraw from acting on the next bubble or pet.
 
-use super::App;
+use super::{cancel_frame, App};
 use pet_render::AlertTarget;
 use smithay_client_toolkit::{
     dispatch2::Dispatch2,
@@ -17,6 +17,7 @@ use smithay_client_toolkit::{
 #[derive(Default)]
 pub(super) struct AlertInput {
     presentation: Option<wp_presentation::WpPresentation>,
+    fallback: Option<wl_callback::WlCallback>,
     target: Option<AlertTarget>,
     generation: u64,
     phase: Phase,
@@ -41,6 +42,7 @@ impl AlertInput {
     /// A removed surface cannot send feedback for a replacement frame.
     /// Invalidate outstanding callbacks and let the next surface start fresh.
     pub fn surface_removed(&mut self) {
+        cancel_frame(&mut self.fallback);
         if self.target.take().is_some() || self.pending() {
             self.generation = self.generation.wrapping_add(1);
             self.phase = Phase::Ready;
@@ -64,7 +66,6 @@ impl AlertInput {
         surface: &WlSurface,
         qh: &QueueHandle<App>,
     ) {
-        let previous = self.generation;
         self.update(target);
         // Removing the last bubble exposes the pet to the same queued press.
         // A transition to None needs feedback just like a new alert ID.
@@ -77,10 +78,10 @@ impl AlertInput {
         if let Some(presentation) = &self.presentation {
             // A newer buffer may supersede this one. Only Presented counts.
             presentation.feedback(surface, qh, commit);
-        } else if previous != self.generation {
+        } else if self.fallback.is_none() {
             // Without wp_presentation, wait through two repaints. A compositor
             // can send the first frame callback before displaying the buffer.
-            surface.frame(qh, Frame(commit, Some(surface.clone())));
+            self.fallback = Some(surface.frame(qh, Frame(commit, Some(surface.clone()))));
         }
     }
 
@@ -160,18 +161,25 @@ impl Dispatch2<wl_callback::WlCallback, App> for Frame {
     fn event(
         &self,
         app: &mut App,
-        _: &wl_callback::WlCallback,
+        callback: &wl_callback::WlCallback,
         _: wl_callback::Event,
         conn: &Connection,
         qh: &QueueHandle<App>,
     ) {
         let Frame(commit, surface) = self;
+        if app.alert_input.fallback.as_ref() != Some(callback) {
+            return;
+        }
+        app.alert_input.fallback = None;
         if commit.generation != app.alert_input.generation {
+            // The bubble changed while callbacks were withheld. Start both
+            // repaints for the latest target on the next commit.
+            app.request_controls_draw();
             return;
         }
         if let Some(surface) = surface {
-            surface.frame(qh, Frame(*commit, None));
-            app.needs_draw = true;
+            app.alert_input.fallback = Some(surface.frame(qh, Frame(*commit, None)));
+            app.request_controls_draw();
         } else {
             commit.presented(app, conn, qh);
         }

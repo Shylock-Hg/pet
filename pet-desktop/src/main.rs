@@ -22,7 +22,9 @@ use smithay_client_toolkit::{
         calloop_wayland_source::WaylandSource,
         client::{
             globals::{registry_queue_init, GlobalList},
-            protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+            protocol::{
+                wl_callback::WlCallback, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
+            },
             Connection, Proxy, QueueHandle,
         },
         protocols::xdg::shell::client::xdg_positioner::{
@@ -242,7 +244,6 @@ fn run() -> Result<(), String> {
         &options.clone_for_activate(),
         Arc::clone(&service),
     )?;
-    let mut last_render = 0u64;
     let mut last_save = now;
     let result = loop {
         if app.exit || stopping.load(Ordering::Relaxed) {
@@ -255,22 +256,28 @@ fn run() -> Result<(), String> {
         // its layer surface, as soon as an output is available again.
         app.recreate_layer_surface(&qh);
         let now = unix_millis();
-        app.service.tick(now);
         if app.persist && now.saturating_sub(last_save) >= 30_000 {
             app.save();
             last_save = now;
         }
-        if app.needs_draw || now.saturating_sub(last_render) >= 33 {
-            if let Err(error) = app.draw(&qh) {
-                eprintln!("pet-desktop: could not draw frame: {error}");
-            }
-            app.needs_draw = false;
-            last_render = now;
+        if let Err(error) = app.draw_if_needed(&qh, now) {
+            eprintln!("pet-desktop: could not draw frame: {error}");
         }
     };
     drop(server);
     app.save();
     result
+}
+
+/// The compositor can delete a surface's pending callbacks without sending
+/// done. Retire our end before destroying the surface so delete_id frees the
+/// object slot even in that case.
+fn cancel_frame(callback: &mut Option<WlCallback>) {
+    if let Some(callback) = callback.take() {
+        if let Some(backend) = callback.backend().upgrade() {
+            let _ = backend.destroy_object(&callback.id());
+        }
+    }
 }
 
 enum Shell {
@@ -396,10 +403,36 @@ struct OpenMenu {
     hovered: Option<usize>,
 }
 
+#[derive(Default)]
+struct SurfaceFrames {
+    pending: Option<WlCallback>,
+    last_draw_ms: u64,
+}
+
+impl SurfaceFrames {
+    fn controls_due(&self, renderer: &Renderer, scene: &Scene<'_>) -> bool {
+        self.pending.is_none() && renderer.desktop_controls_due(scene, self.last_draw_ms)
+    }
+
+    fn submit(&mut self, surface: &wl_surface::WlSurface, qh: &QueueHandle<App>, now: u64) {
+        self.pending
+            .get_or_insert_with(|| surface.frame(qh, FrameCallbackData(surface.clone())));
+        self.last_draw_ms = now;
+    }
+}
+
 struct Controls {
     popup: Popup,
     configured: bool,
+    needs_draw: bool,
+    frames: SurfaceFrames,
     input_rects: Option<Vec<InputRect>>,
+}
+
+impl Drop for Controls {
+    fn drop(&mut self) {
+        cancel_frame(&mut self.frames.pending);
+    }
 }
 
 struct App {
@@ -422,6 +455,8 @@ struct App {
     recreate_pending: bool,
     configured: bool,
     needs_draw: bool,
+    frames: SurfaceFrames,
+    last_alert: Option<(String, usize)>,
     exit: bool,
     pointer: Option<wl_pointer::WlPointer>,
     seat: Option<wl_seat::WlSeat>,
@@ -519,6 +554,8 @@ impl App {
             recreate_pending: false,
             configured: false,
             needs_draw: true,
+            frames: SurfaceFrames::default(),
+            last_alert: None,
             exit: false,
             pointer: None,
             seat: None,
@@ -672,6 +709,7 @@ impl App {
         let margin = self.clamped_layer_margin();
         let size = self.renderer.desktop_pet_size();
         let layer = create_layer_surface(&self.compositor, layer_shell, qh, size, margin);
+        cancel_frame(&mut self.frames.pending);
         self.shell = Shell::Layer(layer);
         self.alert_input.surface_removed();
         self.surface_size = size;
@@ -697,24 +735,53 @@ impl App {
         }
     }
 
-    fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
-        if !self.configured {
+    fn draw_if_needed(&mut self, qh: &QueueHandle<Self>, now: u64) -> Result<(), String> {
+        if !self.configured || self.recreate_pending {
+            self.service.tick(now);
             return Ok(());
         }
-        let now = unix_millis();
+        // snapshot also ticks the pet and prunes expired alerts.
         let state = self.service.snapshot(now);
         let scene = Scene {
             pet: &state.pet,
             alerts: &state.alerts,
             now_ms: now,
         };
+        // Input and changes to the visible alert or queue badge can require
+        // an immediate commit, even while animation is waiting for a frame.
+        let alert = scene.alerts.first().map(|a| (&a.id, scene.alerts.len()));
+        let alert_changed = self.last_alert.as_ref().map(|(id, count)| (id, *count)) != alert;
         let menu = self.menu.map(|open| self.last_link.menu(open));
+        let pet_due = self.frames.pending.is_none()
+            && self
+                .renderer
+                .desktop_pet_due(&scene, self.frames.last_draw_ms);
+        let layer_due = matches!(self.shell, Shell::Layer(_))
+            && (alert_changed || self.frames.controls_due(&self.renderer, &scene));
+        if self.needs_draw || pet_due || layer_due {
+            self.draw_main(qh, &scene, menu.as_ref())?;
+        }
+
+        self.draw_popup(qh, &scene, menu.as_ref(), self.needs_draw || alert_changed)?;
+        self.needs_draw = false;
+        if alert_changed {
+            self.last_alert = alert.map(|(id, count)| (id.clone(), count));
+        }
+        Ok(())
+    }
+
+    fn draw_main(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        scene: &Scene<'_>,
+        menu: Option<&Menu<'_>>,
+    ) -> Result<(), String> {
         let expanded = menu.is_some() || !scene.alerts.is_empty();
         let pet_size = self.renderer.desktop_pet_size();
         let (frame, size) = match &self.shell {
-            Shell::Window(..) => (self.renderer.render_desktop_pet(&scene), pet_size),
+            Shell::Window(..) => (self.renderer.render_desktop_pet(scene), pet_size),
             Shell::Layer(_) => {
-                let frame = self.renderer.render_desktop(&scene, menu.as_ref());
+                let frame = self.renderer.render_desktop(scene, menu);
                 // Keep local coordinates stable during a drag.
                 let size = if self.drag.is_some() {
                     self.surface_size
@@ -748,58 +815,90 @@ impl App {
             }
             self.surface_size = size;
         }
-        surface.frame(qh, FrameCallbackData(surface.clone()));
+        self.frames.submit(surface, qh, scene.now_ms);
         if matches!(self.shell, Shell::Layer(_)) {
             self.alert_input
-                .submit(self.renderer.alert_target(&scene), surface, qh);
+                .submit(self.renderer.alert_target(scene), surface, qh);
         }
         self.shell.commit();
+        Ok(())
+    }
 
-        if let Shell::Window(window, shell) = &self.shell {
-            if !expanded {
+    // A popup can extend beyond a fully covered toplevel. Neither
+    // surface's animation callback grants permission to draw the other.
+    fn draw_popup(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        scene: &Scene<'_>,
+        menu: Option<&Menu<'_>>,
+        force: bool,
+    ) -> Result<(), String> {
+        let Shell::Window(window, shell) = &self.shell else {
+            return Ok(());
+        };
+        if menu.is_none() && scene.alerts.is_empty() {
+            if self.controls.is_some() {
                 self.alert_input.surface_removed();
                 self.controls = None;
-            } else if let Some(controls) = &mut self.controls {
-                if controls.configured {
-                    let frame = self.renderer.render_desktop_controls(&scene, menu.as_ref());
-                    let surface = controls.popup.wl_surface();
-                    attach_frame(
-                        &mut self.pool,
-                        &self.compositor,
-                        surface,
-                        &mut controls.input_rects,
-                        &frame,
-                        (frame.width, frame.height),
-                    )?;
-                    self.alert_input
-                        .submit(self.renderer.alert_target(&scene), surface, qh);
-                    surface.commit();
-                }
-            } else {
-                // Prefer the same bottom-right alignment as the overlay. Let
-                // the compositor slide controls independently at output edges.
-                let position = XdgPositioner::new(shell).map_err(|e| e.to_string())?;
-                position.set_size(frame.width as i32, frame.height as i32);
-                position.set_anchor_rect(0, 0, pet_size.0 as i32, pet_size.1 as i32);
-                position.set_anchor(PopupAnchor::BottomRight);
-                position.set_gravity(Gravity::TopLeft);
-                position.set_constraint_adjustment(
-                    ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY,
-                );
-                if position.version() >= 3 {
-                    position.set_reactive();
-                }
-                let popup =
-                    Popup::new(window.xdg_surface(), &position, qh, &self.compositor, shell)
-                        .map_err(|e| e.to_string())?;
-                self.controls = Some(Controls {
-                    popup,
-                    configured: false,
-                    input_rects: None,
-                });
             }
+            return Ok(());
         }
+        let Some(controls) = &mut self.controls else {
+            // Prefer the same bottom-right alignment as the overlay. Let
+            // the compositor slide controls independently at output edges.
+            let position = XdgPositioner::new(shell).map_err(|e| e.to_string())?;
+            position.set_size(self.renderer.width() as i32, self.renderer.height() as i32);
+            let pet_size = self.renderer.desktop_pet_size();
+            position.set_anchor_rect(0, 0, pet_size.0 as i32, pet_size.1 as i32);
+            position.set_anchor(PopupAnchor::BottomRight);
+            position.set_gravity(Gravity::TopLeft);
+            position.set_constraint_adjustment(
+                ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY,
+            );
+            if position.version() >= 3 {
+                position.set_reactive();
+            }
+            let popup = Popup::new(window.xdg_surface(), &position, qh, &self.compositor, shell)
+                .map_err(|e| e.to_string())?;
+            self.controls = Some(Controls {
+                popup,
+                configured: false,
+                needs_draw: false,
+                frames: SurfaceFrames::default(),
+                input_rects: None,
+            });
+            return Ok(());
+        };
+
+        let redraw =
+            force || controls.needs_draw || controls.frames.controls_due(&self.renderer, scene);
+        if !controls.configured || !redraw {
+            return Ok(());
+        }
+        let frame = self.renderer.render_desktop_controls(scene, menu);
+        let surface = controls.popup.wl_surface();
+        attach_frame(
+            &mut self.pool,
+            &self.compositor,
+            surface,
+            &mut controls.input_rects,
+            &frame,
+            (frame.width, frame.height),
+        )?;
+        self.alert_input
+            .submit(self.renderer.alert_target(scene), surface, qh);
+        controls.frames.submit(surface, qh, scene.now_ms);
+        surface.commit();
+        controls.needs_draw = false;
         Ok(())
+    }
+
+    fn request_controls_draw(&mut self) {
+        if let Some(controls) = &mut self.controls {
+            controls.needs_draw = true;
+        } else {
+            self.needs_draw = true;
+        }
     }
 }
 
@@ -864,14 +963,14 @@ impl PopupHandler for App {
     ) {
         if let Some(controls) = self.controls.as_mut().filter(|c| c.popup == *popup) {
             controls.configured = true;
-            self.needs_draw = true;
+            controls.needs_draw = true;
         }
     }
 
     fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
         if self.controls.as_ref().is_some_and(|c| c.popup == *popup) {
-            self.controls = None;
             self.alert_input.surface_removed();
+            self.controls = None;
             self.menu = None;
             self.needs_draw = true;
         }
@@ -901,10 +1000,20 @@ impl CompositorHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        self.needs_draw = true;
+        // A callback grants permission to animate. It doesn't advance the
+        // sprite clock, and late callbacks belong to the old surface.
+        if surface == self.shell.surface() {
+            self.frames.pending = None;
+        } else if let Some(controls) = self
+            .controls
+            .as_mut()
+            .filter(|c| surface == c.popup.wl_surface())
+        {
+            controls.frames.pending = None;
+        }
     }
 
     fn surface_enter(
