@@ -284,6 +284,17 @@ if [[ ${2:-} == --pause-audio ]]; then
         "$work/click" 836 618 left
         sleep .4
     }
+    capture_chime() {
+        for attempt in {1..30}; do
+            if [[ -s "$work/chime.raw" ]]; then
+                mv "$work/chime.raw" "$work/$1.raw"
+                return
+            fi
+            sleep .1
+        done
+        echo "Missing chime for $1" >&2
+        return 1
+    }
     curl -fsS -d 'title=Slow' "$api/v1/alerts" >/dev/null
     sleep .6
     toggle_layer_alerts
@@ -296,21 +307,29 @@ if [[ ${2:-} == --pause-audio ]]; then
 
     # Subsequent opens write a regular file. Only resuming may create it.
     rm "$work/chime.raw"
-    curl -fsS -d 'title=Pending&ttl_seconds=1' "$api/v1/alerts" >/dev/null
+    curl -fsS -d 'title=Pending&severity=error&ttl_seconds=1' "$api/v1/alerts" >/dev/null
+    curl -fsS -d 'title=Last&severity=success' "$api/v1/alerts" >/dev/null
     sleep 1.5
     test ! -e "$work/chime.raw"
-    curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Slow", "Pending"]'
+    curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Slow", "Pending", "Last"]'
     toggle_layer_alerts
-    for attempt in {1..30}; do
-        if [[ -s "$work/chime.raw" ]]; then break; fi
-        sleep .1
-    done
-    test -s "$work/chime.raw"
+    capture_chime Slow
+    # Both dismissal and natural expiry should advance to a distinct chime.
+    curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
+    capture_chime Pending
+    capture_chime Last
+    curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Last"]'
+    if cmp -s "$work/Slow.raw" "$work/Pending.raw" ||
+        cmp -s "$work/Pending.raw" "$work/Last.raw" ||
+        cmp -s "$work/Slow.raw" "$work/Last.raw"; then
+        echo 'Expected a different chime for each pending severity' >&2
+        exit 1
+    fi
 
     # Pause the resumed ringtone and wait past the repeat interval.
     toggle_layer_alerts
     wait_for_resting_pet
-    rm "$work/chime.raw"
+    rm -f "$work/chime.raw"
     sleep 1.5
     test ! -e "$work/chime.raw"
     exit

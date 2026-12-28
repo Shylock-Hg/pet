@@ -126,13 +126,24 @@ impl Notifier {
     /// [`Notifier::confirm_all`] to stop it, or [`Notifier::ring_alert`] when
     /// the alert id is available so a single alert can be confirmed.
     pub fn ring(&self, severity: Severity) {
-        self.start_ring(String::new(), severity);
+        self.start_ring(String::new(), severity, true);
     }
 
     /// Start a ringtone that repeats for up to [`RING_DURATION`] until the
     /// alert is confirmed with [`Notifier::confirm`].
     pub fn ring_alert(&self, alert: &Alert) {
-        self.start_ring(alert.id.clone(), alert.severity);
+        self.start_ring(alert.id.clone(), alert.severity, true);
+    }
+
+    /// Advance the paused queue without silencing unrelated live alerts.
+    /// A quick dismissal can reveal the next bubble inside the burst interval.
+    pub fn resume_alert(&self, previous: Option<&str>, current: Option<&Alert>) {
+        if let Some(id) = previous {
+            self.confirm(id);
+        }
+        if let Some(alert) = current {
+            self.start_ring(alert.id.clone(), alert.severity, false);
+        }
     }
 
     /// Stop the ringtone for one alert.  This is safe to call for alerts that
@@ -179,7 +190,7 @@ impl Notifier {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn start_ring(&self, key: String, severity: Severity) {
+    fn start_ring(&self, key: String, severity: Severity, throttle: bool) {
         if !self.config.enabled || self.config.volume <= 0.0 {
             return;
         }
@@ -189,9 +200,10 @@ impl Notifier {
         {
             let mut state = self.lock_state();
             let now = Instant::now();
-            if state
-                .last_ring
-                .is_some_and(|previous| now.duration_since(previous) < MIN_RING_INTERVAL)
+            if throttle
+                && state
+                    .last_ring
+                    .is_some_and(|previous| now.duration_since(previous) < MIN_RING_INTERVAL)
             {
                 return;
             }

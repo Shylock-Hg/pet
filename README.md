@@ -96,9 +96,10 @@ Choose **Disable alerts** to hide bubbles and stop ringing. While paused,
 them. The queue holds the newest 32 alerts.
 
 **Enable alerts** shows pending bubbles one at a time, oldest first. Each
-timer resumes when its bubble reaches the front. Existing alerts keep their
-remaining time, and alerts received during the pause get their full display
-time. Alerts start enabled each time you launch the desktop app.
+timer resumes when its bubble reaches the front. If sound is on, the chime
+starts then too. Existing alerts keep their remaining time, and alerts
+received during the pause get their full display time. Alerts start enabled
+each time you launch the desktop app.
 
 ### If clicking a bubble opens no tab
 

@@ -9,17 +9,24 @@ struct QueuedAlert {
     // The renderer measures age and fade against display time, but the API
     // and history must keep the original receipt timestamp.
     display_start_ms: u64,
-    // Held until the desktop resumes and this bubble reaches the front.
-    held_at_ms: Option<u64>,
+    delivery: Delivery,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Delivery {
+    Live,
+    Held(u64),
+    Resumed,
 }
 
 impl QueuedAlert {
     fn resume(&mut self, now_ms: u64) {
-        if let Some(held_at) = self.held_at_ms.take() {
+        if let Delivery::Held(held_at) = self.delivery {
             let age = held_at.saturating_sub(self.display_start_ms);
             let remaining = self.alert.expires_at_ms.saturating_sub(held_at);
             self.display_start_ms = now_ms.saturating_sub(age);
             self.alert.expires_at_ms = now_ms.saturating_add(remaining);
+            self.delivery = Delivery::Resumed;
         }
     }
 
@@ -52,7 +59,11 @@ impl AlertCenter {
         self.queued.push(QueuedAlert {
             alert: alert.clone(),
             display_start_ms: now_ms,
-            held_at_ms: self.paused.then_some(now_ms),
+            delivery: if self.paused {
+                Delivery::Held(now_ms)
+            } else {
+                Delivery::Live
+            },
         });
         Ok(alert)
     }
@@ -68,12 +79,21 @@ impl AlertCenter {
         if paused {
             self.prune(now_ms);
             for entry in &mut self.queued {
-                entry.held_at_ms.get_or_insert(now_ms);
+                if !matches!(entry.delivery, Delivery::Held(_)) {
+                    entry.delivery = Delivery::Held(now_ms);
+                }
             }
         } else if let Some(first) = self.queued.first_mut() {
             first.resume(now_ms);
         }
         self.paused = paused;
+    }
+
+    /// After pruning, identify a pending bubble that has reached the front.
+    /// Live alerts already triggered their notification on arrival.
+    pub fn resumed_front(&self) -> Option<&Alert> {
+        let first = self.queued.first()?;
+        matches!(first.delivery, Delivery::Resumed).then_some(&first.alert)
     }
 
     fn remove(&mut self, index: usize, now_ms: u64) -> Alert {
@@ -132,7 +152,7 @@ impl AlertCenter {
         let expired: Vec<_> = self
             .queued
             .extract_if(.., |entry| {
-                entry.held_at_ms.is_none() && !entry.alert.is_active(now_ms)
+                !matches!(entry.delivery, Delivery::Held(_)) && !entry.alert.is_active(now_ms)
             })
             .collect();
         for entry in expired {

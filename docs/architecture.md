@@ -146,6 +146,12 @@ finish. A slow log reader cannot hold up ringtone starts or cancellations.
 `Notifier::ring_alert` throttles bursts and starts a playback thread that
 repeats the chime for up to 30 seconds or until confirmation.
 
+Pausing the desktop stops all chimes. On resume, only the oldest pending
+bubble rings. Each desktop frame checks whether the queue has advanced,
+including when an HTTP request triggered expiry. A change stops the previous
+resumed chime and starts the next one without burst throttling. If the worker
+queue is full, the next frame retries with the current bubble.
+
 Linux playback uses the `alsa` crate to write PCM to the system ALSA library;
 no player executable is spawned. Android opens an AAudio output stream directly
 through the NDK. The feature can be disabled with `PET_SOUND=0` or `--no-sound`,

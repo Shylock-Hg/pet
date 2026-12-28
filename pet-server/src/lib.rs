@@ -30,6 +30,7 @@ const NOTIFICATION_BACKLOG: usize = 64;
 /// Keep callbacks short and avoid submitting alert changes from a callback.
 /// A full worker queue applies backpressure to alert changes.
 pub type AlertNotifier = Arc<dyn Fn(&Alert) + Send + Sync + 'static>;
+type ResumeNotifier = Arc<dyn Fn(Option<&str>, Option<&Alert>) + Send + Sync>;
 
 /// Shared state used by every frontend and the HTTP thread.
 pub struct Service {
@@ -39,6 +40,7 @@ pub struct Service {
     notifier: Option<AlertNotifier>,
     dismiss_notifier: Option<AlertNotifier>,
     pause_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
+    resume_notifier: Option<ResumeNotifier>,
 }
 
 impl std::fmt::Debug for Service {
@@ -50,6 +52,7 @@ impl std::fmt::Debug for Service {
             .field("notifier", &self.notifier.is_some())
             .field("dismiss_notifier", &self.dismiss_notifier.is_some())
             .field("pause_notifier", &self.pause_notifier.is_some())
+            .field("resume_notifier", &self.resume_notifier.is_some())
             .finish()
     }
 }
@@ -65,6 +68,7 @@ type Notification = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Notifications {
     sender: Option<mpsc::SyncSender<Notification>>,
+    resumed_id: Option<String>,
 }
 
 impl Notifications {
@@ -75,7 +79,7 @@ impl Notifications {
         self.enqueue(Box::new(move || callback(&alert)));
     }
 
-    fn enqueue(&mut self, notification: Notification) {
+    fn sender(&mut self) -> Option<&mpsc::SyncSender<Notification>> {
         if self.sender.is_none() {
             let (tx, rx) = mpsc::sync_channel::<Notification>(NOTIFICATION_BACKLOG);
             if let Err(error) = thread::Builder::new()
@@ -87,13 +91,16 @@ impl Notifications {
                 })
             {
                 eprintln!("pet-server: could not start notification worker: {error}");
-                return;
+                return None;
             }
             self.sender = Some(tx);
         }
+        self.sender.as_ref()
+    }
+
+    fn enqueue(&mut self, notification: Notification) {
         if self
-            .sender
-            .as_ref()
+            .sender()
             .is_some_and(|sender| sender.send(notification).is_err())
         {
             eprintln!("pet-server: notification worker stopped");
@@ -131,6 +138,7 @@ impl Service {
             notifier: None,
             dismiss_notifier: None,
             pause_notifier: None,
+            resume_notifier: None,
         }
     }
 
@@ -157,6 +165,16 @@ impl Service {
         self
     }
 
+    /// Override the usual start callback for pending bubbles. Stop the previous
+    /// resumed ringtone by ID even when it expired without a dismissal.
+    pub fn with_resume_notifier(
+        mut self,
+        notifier: impl Fn(Option<&str>, Option<&Alert>) + Send + Sync + 'static,
+    ) -> Self {
+        self.resume_notifier = Some(Arc::new(notifier));
+        self
+    }
+
     pub fn default_pet() -> Self {
         Self::new(Pet::default_at(unix_millis()))
     }
@@ -164,9 +182,46 @@ impl Service {
     /// Unlike the HTTP snapshot, this excludes pending alerts and uses
     /// display time for the renderer without pausing the pet's simulation.
     pub fn display_snapshot(&self, now_ms: u64) -> (Pet, Vec<Alert>) {
+        // If another change is still sending notifications, let the next
+        // frame pick up the visible bubble instead of waiting on that sender.
+        let notifications = self.notifications.try_lock().ok();
         let mut inner = self.inner.lock().expect("pet state mutex poisoned");
         inner.pet.tick(now_ms);
-        (inner.pet.clone(), inner.alerts.for_display(now_ms))
+        let scene = (inner.pet.clone(), inner.alerts.for_display(now_ms));
+        if let Some(mut notifications) = notifications {
+            self.sync_resumed(&mut notifications, inner);
+        }
+        scene
+    }
+
+    // HTTP reads can advance expiry before a frame does. Compare the current
+    // front with the last one we notified, skipping any that are already gone.
+    fn sync_resumed(&self, notifications: &mut Notifications, inner: MutexGuard<'_, Inner>) {
+        let current = inner.alerts.resumed_front();
+        if current.map(|a| &a.id) == notifications.resumed_id.as_ref() {
+            return;
+        }
+        let current = current.cloned();
+        drop(inner);
+        let id = current.as_ref().map(|a| a.id.clone());
+        let change: Notification = if let Some(callback) = self.resume_notifier.clone() {
+            let previous = notifications.resumed_id.clone();
+            Box::new(move || callback(previous.as_deref(), current.as_ref()))
+        } else if let (Some(callback), Some(alert)) = (self.notifier.clone(), current) {
+            Box::new(move || callback(&alert))
+        } else {
+            notifications.resumed_id = id;
+            return;
+        };
+        // A full queue must not stall drawing. Retry on the next frame
+        // against whichever bubble is then visible.
+        if let Some(sender) = notifications.sender() {
+            match sender.try_send(change) {
+                Ok(()) => notifications.resumed_id = id,
+                Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => notifications.sender = None,
+            }
+        }
     }
 
     pub fn snapshot(&self, now_ms: u64) -> StateSnapshot {
@@ -220,15 +275,12 @@ impl Service {
         inner.alerts.set_paused(pause, now_ms);
         if pause {
             drop(inner);
+            notifications.resumed_id = None;
             if let Some(callback) = self.pause_notifier.clone() {
                 notifications.enqueue(Box::new(move || callback()));
             }
         } else {
-            let alerts = inner.alerts.active(now_ms);
-            drop(inner);
-            for alert in &alerts {
-                notifications.notify(&self.notifier, alert);
-            }
+            self.sync_resumed(&mut notifications, inner);
         }
     }
 
@@ -955,9 +1007,80 @@ mod tests {
         assert_eq!(next(), "silence");
         assert_eq!(next(), "stop cancelled");
         assert_eq!(next(), "ring first");
-        assert_eq!(next(), "ring second");
         assert!(service.dismiss_active(&first.id, 100_001).is_some());
+        service.display_snapshot(100_002);
         assert_eq!(next(), "stop first");
+        assert_eq!(next(), "ring second");
+    }
+
+    #[test]
+    fn resumed_chimes_follow_the_visible_front_across_reads_and_expiry() {
+        let (send, events) = mpsc::channel();
+        let service = Service::new(Pet::default_at(0)).with_resume_notifier(move |old, new| {
+            send.send((old.map(str::to_owned), new.map(|a| a.id.clone())))
+                .unwrap()
+        });
+        let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+        let push = |title| {
+            service
+                .push_alert(
+                    AlertRequest {
+                        ttl_seconds: Some(1),
+                        ..AlertRequest::info(title, "")
+                    },
+                    0,
+                )
+                .unwrap()
+                .id
+        };
+        service.toggle_alerts(0);
+        let first = push("first");
+        let cancelled = push("cancelled");
+        let last = push("last");
+        service.toggle_alerts(10_000);
+        service.display_snapshot(10_000);
+        service.display_snapshot(10_100);
+        assert!(service.dismiss_alert(&cancelled, 10_200));
+        // An HTTP read can advance the queue before the next desktop frame.
+        assert_eq!(service.snapshot(11_000).alerts[0].id, last);
+        service.display_snapshot(11_001);
+        service.display_snapshot(11_002);
+        service.display_snapshot(12_000);
+        assert_eq!(next(), (None, Some(first.clone())));
+        assert_eq!(next(), (Some(first), Some(last.clone())));
+        assert_eq!(next(), (Some(last), None));
+        assert!(service
+            .alert_history(12_000)
+            .last()
+            .unwrap()
+            .dismissed_at_ms
+            .is_none());
+    }
+
+    #[test]
+    fn busy_notification_queue_retries_only_the_current_bubble() {
+        let (send, rings) = mpsc::channel();
+        let service = Service::default_pet().with_notifier(move |alert| {
+            send.send(alert.title.clone()).unwrap();
+        });
+        // Control when the worker consumes each notification.
+        let (sender, worker) = mpsc::sync_channel(1);
+        service.notifications.lock().unwrap().sender = Some(sender);
+        service.toggle_alerts(0);
+        for title in ["first", "skipped", "last"] {
+            service
+                .push_alert(AlertRequest::info(title, ""), 1)
+                .unwrap();
+        }
+        service.toggle_alerts(10);
+        service.dismiss_oldest(11);
+        assert_eq!(service.display_snapshot(12).1[0].title, "skipped");
+        service.dismiss_oldest(13);
+        worker.try_recv().unwrap()();
+        service.display_snapshot(14);
+        worker.try_recv().unwrap()();
+        assert_eq!(rings.try_recv().unwrap(), "first");
+        assert_eq!(rings.try_recv().unwrap(), "last");
     }
 
     #[test]
