@@ -316,23 +316,29 @@ if [[ ${2:-} == --pause-audio ]]; then
     exit
 fi
 
-# Pause a visible bubble, then queue a second one while the popup is gone.
-# The original must still be first after waiting longer than its TTL.
+# Pause a visible bubble, then queue two alerts with equal lifetimes.
+# The original must still be first after waiting longer than all three TTLs.
 curl -fsS -H 'Content-Type: application/json' -d '{"title":"First","ttl_seconds":4}' \
     "$api/v1/alerts" >/dev/null
 sleep .6
 toggle_alerts
 wait_for_resting_pet
-curl -fsS -H 'Content-Type: application/json' -d '{"title":"Build finished","body":"Passed"}' \
+curl -fsS -d 'title=Second&ttl_seconds=3' "$api/v1/alerts" >/dev/null
+curl -fsS -H 'Content-Type: application/json' \
+    -d '{"title":"Build finished","body":"Passed","ttl_seconds":3}' \
     "$api/v1/alerts" >/dev/null
 sleep 4.2
 wait_for_resting_pet
-curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["First", "Build finished"]'
+curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["First", "Second", "Build finished"]'
 curl -fsS "$api/v1/alerts/history" | jq -e '.alerts == []'
 toggle_alerts
 "$work/click" 130 45 left
 sleep .6
 curl -fsS "$api/v1/alerts/history" | jq -e '.alerts[0] | .title == "First" and .dismissed_at_ms != null'
+curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Second", "Build finished"]'
+# Let the second expire naturally. The third must still get its own turn.
+sleep 3
+curl -fsS "$api/v1/alerts/history" | jq -e '.alerts[1] | .title == "Second" and .dismissed_at_ms == null'
 spectacle -b -n -f -o "$work/alert.png"
 tesseract "$work/alert.png" "$work/text" --psm 11
 grep -F 'Build finished' "$work/text.txt"

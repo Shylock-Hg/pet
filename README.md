@@ -91,11 +91,14 @@ double-click to feed. Click a bubble to dismiss it, and right-click for the
 [action menu](docs/action-menu.png). Use *Quit pet* to close the overlay.
 It never captures keyboard input.
 
-Choose **Disable alerts** to hide bubbles and stop ringing. **Enable alerts**
-resumes the queue, oldest first. Existing alerts keep their remaining time;
-new ones get their full display time. While paused, `petctl alerts` still lists
-pending alerts and **Dismiss all alerts** clears them. The queue holds the
-newest 32 alerts. Alerts start enabled each time you launch the desktop app.
+Choose **Disable alerts** to hide bubbles and stop ringing. While paused,
+`petctl alerts` still lists pending alerts and **Dismiss all alerts** clears
+them. The queue holds the newest 32 alerts.
+
+**Enable alerts** shows pending bubbles one at a time, oldest first. Each
+timer resumes when its bubble reaches the front. Existing alerts keep their
+remaining time, and alerts received during the pause get their full display
+time. Alerts start enabled each time you launch the desktop app.
 
 ### If clicking a bubble opens no tab
 

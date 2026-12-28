@@ -254,10 +254,11 @@ impl Service {
 
     fn dismiss_one(&self, id: &str, now_ms: u64, visible_only: bool) -> Option<Alert> {
         let (mut notifications, mut inner) = self.alert_change();
-        if visible_only && inner.alerts.is_paused() {
-            return None;
-        }
-        let alert = inner.alerts.dismiss_one(id, now_ms)?;
+        let alert = if visible_only {
+            inner.alerts.dismiss_visible(id, now_ms)
+        } else {
+            inner.alerts.dismiss_one(id, now_ms)
+        }?;
         drop(inner);
         notifications.notify(&self.dismiss_notifier, &alert);
         Some(alert)
@@ -948,6 +949,7 @@ mod tests {
         assert_eq!(shown.len(), 2);
         assert_eq!(shown[0].id, first.id);
         assert_eq!(shown[1].id, second.id);
+        assert!(service.dismiss_active(&second.id, 100_001).is_none());
         release.send(()).unwrap();
         assert_eq!(next(), "ring first");
         assert_eq!(next(), "silence");

@@ -9,6 +9,24 @@ struct QueuedAlert {
     // The renderer measures age and fade against display time, but the API
     // and history must keep the original receipt timestamp.
     display_start_ms: u64,
+    // Held until the desktop resumes and this bubble reaches the front.
+    held_at_ms: Option<u64>,
+}
+
+impl QueuedAlert {
+    fn resume(&mut self, now_ms: u64) {
+        if let Some(held_at) = self.held_at_ms.take() {
+            let age = held_at.saturating_sub(self.display_start_ms);
+            let remaining = self.alert.expires_at_ms.saturating_sub(held_at);
+            self.display_start_ms = now_ms.saturating_sub(age);
+            self.alert.expires_at_ms = now_ms.saturating_add(remaining);
+        }
+    }
+
+    fn into_alert(mut self, now_ms: u64) -> Alert {
+        self.resume(now_ms);
+        self.alert
+    }
 }
 
 /// Alert queue with expiry and a small dismissed history.
@@ -16,7 +34,7 @@ struct QueuedAlert {
 pub struct AlertCenter {
     queued: Vec<QueuedAlert>,
     history: Vec<Alert>,
-    paused_at_ms: Option<u64>,
+    paused: bool,
 }
 
 impl AlertCenter {
@@ -28,27 +46,44 @@ impl AlertCenter {
         let alert = request.into_alert(now_ms)?;
         self.prune(now_ms);
         if self.queued.len() >= MAX_QUEUED_ALERTS {
-            let oldest = self.queued.remove(0);
-            self.remember(oldest.alert);
+            let oldest = self.remove(0, now_ms);
+            self.remember(oldest);
         }
         self.queued.push(QueuedAlert {
             alert: alert.clone(),
             display_start_ms: now_ms,
+            held_at_ms: self.paused.then_some(now_ms),
         });
         Ok(alert)
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused_at_ms.is_some()
+        self.paused
     }
 
     pub fn set_paused(&mut self, paused: bool, now_ms: u64) {
-        if self.is_paused() != paused {
-            // Expire stale entries before pausing, or account for the last
-            // stretch of paused time before resuming.
-            self.prune(now_ms);
-            self.paused_at_ms = paused.then_some(now_ms);
+        if self.paused == paused {
+            return;
         }
+        if paused {
+            self.prune(now_ms);
+            for entry in &mut self.queued {
+                entry.held_at_ms.get_or_insert(now_ms);
+            }
+        } else if let Some(first) = self.queued.first_mut() {
+            first.resume(now_ms);
+        }
+        self.paused = paused;
+    }
+
+    fn remove(&mut self, index: usize, now_ms: u64) -> Alert {
+        let removed = self.queued.remove(index);
+        if index == 0 && !self.paused {
+            if let Some(next) = self.queued.first_mut() {
+                next.resume(now_ms);
+            }
+        }
+        removed.into_alert(now_ms)
     }
 
     /// The API can still list and dismiss pending alerts during a pause.
@@ -56,7 +91,10 @@ impl AlertCenter {
         self.prune(now_ms);
         self.queued
             .iter()
-            .map(|entry| entry.alert.clone())
+            // Project deadlines on copies so even out-of-order requests
+            // cannot advance the clocks of waiting alerts.
+            .cloned()
+            .map(|entry| entry.into_alert(now_ms))
             .collect()
     }
 
@@ -68,31 +106,34 @@ impl AlertCenter {
         self.prune(now_ms);
         self.queued
             .iter()
-            .map(|entry| Alert {
-                created_at_ms: entry.display_start_ms,
-                ..entry.alert.clone()
+            .cloned()
+            .map(|mut entry| {
+                entry.resume(now_ms);
+                entry.alert.created_at_ms = entry.display_start_ms;
+                entry.alert
             })
             .collect()
     }
 
     /// Expiry is independent of reads and never counts as a confirmation.
     pub fn prune(&mut self, now_ms: u64) {
-        if let Some(paused_at) = &mut self.paused_at_ms {
-            // Requests take timestamps before acquiring the queue lock, so
-            // time can move backwards. Preserve both the age and remaining
-            // TTL at the previous pause time when projecting deadlines.
-            for entry in &mut self.queued {
-                let age = paused_at.saturating_sub(entry.display_start_ms);
-                let remaining = entry.alert.expires_at_ms.saturating_sub(*paused_at);
-                entry.display_start_ms = now_ms.saturating_sub(age);
-                entry.alert.expires_at_ms = now_ms.saturating_add(remaining);
-            }
-            *paused_at = now_ms;
+        if self.paused {
             return;
         }
+        // Advance from each actual deadline, even across a gap in polling.
+        while let Some(first) = self.queued.first() {
+            if first.alert.is_active(now_ms) {
+                break;
+            }
+            let expired = self.remove(0, first.alert.expires_at_ms);
+            self.remember(expired);
+        }
+        // Alerts sent while enabled retain their independent deadlines.
         let expired: Vec<_> = self
             .queued
-            .extract_if(.., |entry| !entry.alert.is_active(now_ms))
+            .extract_if(.., |entry| {
+                entry.held_at_ms.is_none() && !entry.alert.is_active(now_ms)
+            })
             .collect();
         for entry in expired {
             self.remember(entry.alert);
@@ -106,25 +147,33 @@ impl AlertCenter {
     /// Dismiss one alert and return it, so callers can stop its ringtone.
     pub fn dismiss_one(&mut self, id: &str, now_ms: u64) -> Option<Alert> {
         self.prune(now_ms);
-        if let Some(index) = self.queued.iter().position(|entry| entry.alert.id == id) {
-            let mut alert = self.queued.remove(index).alert;
-            alert.dismissed_at_ms = Some(now_ms);
-            self.remember(alert.clone());
-            Some(alert)
-        } else {
-            None
+        let index = self.queued.iter().position(|entry| entry.alert.id == id)?;
+        Some(self.dismiss_at(index, now_ms))
+    }
+
+    /// Only a click on the current bubble may dismiss it and open its link.
+    pub fn dismiss_visible(&mut self, id: &str, now_ms: u64) -> Option<Alert> {
+        self.prune(now_ms);
+        if self.paused || self.queued.first()?.alert.id != id {
+            return None;
         }
+        Some(self.dismiss_at(0, now_ms))
     }
 
     pub fn dismiss_oldest(&mut self, now_ms: u64) -> Option<Alert> {
         self.prune(now_ms);
         if self.queued.is_empty() {
-            return None;
+            None
+        } else {
+            Some(self.dismiss_at(0, now_ms))
         }
-        let mut alert = self.queued.remove(0).alert;
+    }
+
+    fn dismiss_at(&mut self, index: usize, now_ms: u64) -> Alert {
+        let mut alert = self.remove(index, now_ms);
         alert.dismissed_at_ms = Some(now_ms);
         self.remember(alert.clone());
-        Some(alert)
+        alert
     }
 
     pub fn clear(&mut self, now_ms: u64) -> usize {
@@ -138,7 +187,7 @@ impl AlertCenter {
         let drained = std::mem::take(&mut self.queued);
         let mut dismissed = Vec::with_capacity(drained.len());
         for entry in drained {
-            let mut alert = entry.alert;
+            let mut alert = entry.into_alert(now_ms);
             alert.dismissed_at_ms = Some(now_ms);
             self.remember(alert.clone());
             dismissed.push(alert);
@@ -214,9 +263,59 @@ mod tests {
         center.set_paused(false, 200_000);
         assert_eq!(center.active(200_249).len(), 2);
         assert_eq!(center.active(200_250)[0].id, second.id);
-        assert!(center.active(200_750).is_empty());
+        assert_eq!(center.for_display(200_750)[0].age_ms(200_750), 500);
+        assert!(center.active(201_250).is_empty());
         assert_eq!(center.history()[1].created_at_ms, first.created_at_ms);
         assert_eq!(center.history()[2].created_at_ms, second.created_at_ms);
+    }
+
+    #[test]
+    fn resumed_alerts_get_a_turn_even_when_nobody_clicks() {
+        let mut center = AlertCenter::new();
+        center.set_paused(true, 0);
+        for title in ["one", "two", "three"] {
+            center.push(short_alert(title), 100).unwrap();
+        }
+        center.set_paused(false, 10_000);
+        let mut unread = center.clone();
+        for (time, title) in [(10_000, "one"), (11_000, "two"), (12_000, "three")] {
+            let shown = center.for_display(time);
+            assert_eq!(shown.first().map(|a| a.title.as_str()), Some(title));
+            assert_eq!(shown[0].age_ms(time), 0);
+            assert_eq!(shown[0].expires_at_ms, time + 1_000);
+        }
+        assert!(center.active(13_000).is_empty());
+        assert!(unread.active(13_000).is_empty());
+        assert_eq!(unread.history().len(), 3);
+        for (entry, deadline) in unread.history().iter().zip([11_000, 12_000, 13_000]) {
+            assert_eq!(entry.expires_at_ms, deadline);
+            assert_eq!(entry.created_at_ms, 100);
+            assert!(entry.dismissed_at_ms.is_none());
+        }
+    }
+
+    #[test]
+    fn dismissing_or_evicting_the_front_starts_the_next_held_timer() {
+        let mut center = AlertCenter::new();
+        center.set_paused(true, 0);
+        for _ in 0..MAX_QUEUED_ALERTS {
+            center.push(short_alert("held"), 0).unwrap();
+        }
+        center.set_paused(false, 10_000);
+        // An enabled arrival evicts the front and retains its own deadline.
+        let live = center.push(short_alert("live"), 10_500).unwrap();
+        let second = center.dismiss_oldest(10_750).unwrap();
+        assert_eq!(second.expires_at_ms, 11_500);
+        let shown = center.for_display(11_500);
+        assert_eq!(shown.len(), MAX_QUEUED_ALERTS - 2);
+        assert_eq!(shown[0].age_ms(11_500), 750);
+        assert_eq!(center.history().last().unwrap().id, live.id);
+        assert!(center.dismiss_visible(&shown[1].id, 11_500).is_none());
+        assert!(center.dismiss(&shown[1].id, 11_500));
+        assert!(center.dismiss_visible(&shown[0].id, 11_500).is_some());
+        let next = center.for_display(11_500);
+        assert_eq!(next[0].id, shown[2].id);
+        assert_eq!(next[0].expires_at_ms, 12_500);
     }
 
     #[test]
