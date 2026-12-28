@@ -28,7 +28,7 @@ pub const RING_REPEAT_INTERVAL: Duration = Duration::from_millis(1_200);
 /// Do not start another chime while a previous one is still starting.  This
 /// keeps a burst of alerts from producing a pile of overlapping sounds.
 const MIN_RING_INTERVAL: Duration = Duration::from_millis(160);
-/// While waiting to repeat, check often enough that confirmation feels instant.
+/// Target interval for checking cancellation during Linux playback and between rings.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ATTACK_SECONDS: f64 = 0.006;
 const RELEASE_SECONDS: f64 = 0.035;
@@ -244,7 +244,7 @@ impl Notifier {
 fn play_ring(samples: &[i16], stop: &AtomicBool) {
     let deadline = Instant::now() + RING_DURATION;
     while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
-        if let Err(error) = play(samples) {
+        if let Err(error) = play(samples, stop) {
             report_error_once(&error);
             return;
         }
@@ -400,26 +400,30 @@ fn envelope(time: f64, duration: f64) -> f64 {
 }
 
 #[cfg(target_os = "linux")]
-fn play(samples: &[i16]) -> Result<(), String> {
-    linux::play(samples)
-}
+use linux::play;
 
 #[cfg(target_os = "linux")]
 mod linux {
     //! Native Linux playback through the `alsa` crate.
 
-    use super::SAMPLE_RATE;
+    use super::{AtomicBool, Ordering, CANCEL_POLL_INTERVAL, SAMPLE_RATE};
     use alsa::pcm::{Access, Format, HwParams, State, PCM};
     use alsa::{Direction, ValueOr};
 
-    pub(super) fn play(samples: &[i16]) -> Result<(), String> {
+    const WRITE_FRAMES: usize =
+        SAMPLE_RATE as usize * CANCEL_POLL_INTERVAL.as_millis() as usize / 1_000;
+
+    pub(super) fn play(samples: &[i16], stop: &AtomicBool) -> Result<(), String> {
         if samples.is_empty() {
             return Ok(());
         }
 
         let mut errors = Vec::new();
         for device in ["default", "pulse", "pipewire", "sysdefault"] {
-            match play_on_device(device, samples) {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            match play_on_device(device, samples, stop) {
                 Ok(()) => return Ok(()),
                 Err(error) => errors.push(format!("{device}: {error}")),
             }
@@ -430,7 +434,7 @@ mod linux {
         ))
     }
 
-    fn play_on_device(device: &str, samples: &[i16]) -> Result<(), String> {
+    fn play_on_device(device: &str, samples: &[i16], stop: &AtomicBool) -> Result<(), String> {
         let pcm = PCM::new(device, Direction::Playback, false)
             .map_err(|error| format!("open: {error}"))?;
         {
@@ -448,6 +452,10 @@ mod linux {
             params
                 .set_access(Access::RWInterleaved)
                 .map_err(|error| format!("access: {error}"))?;
+            // Avoid queuing the entire chime in a blocking write or drain.
+            params
+                .set_buffer_size_near(WRITE_FRAMES as _)
+                .map_err(|error| format!("buffer size: {error}"))?;
             pcm.hw_params(&params)
                 .map_err(|error| format!("apply hardware parameters: {error}"))?;
         }
@@ -456,8 +464,18 @@ mod linux {
             .io_i16()
             .map_err(|error| format!("open stream: {error}"))?;
         let mut written = 0;
-        while written < samples.len() {
-            match stream.writei(&samples[written..]) {
+        loop {
+            // Pausing can race with device setup as well as playback. Discard
+            // buffered sound and never retry a cancelled chime on another device.
+            if stop.load(Ordering::SeqCst) {
+                let _ = pcm.drop();
+                return Ok(());
+            }
+            if written == samples.len() {
+                break;
+            }
+            let end = (written + WRITE_FRAMES).min(samples.len());
+            match stream.writei(&samples[written..end]) {
                 Ok(0) => return Err("ALSA accepted zero frames".into()),
                 Ok(count) => written += count,
                 Err(error) => {
@@ -475,7 +493,7 @@ mod linux {
 }
 
 #[cfg(target_os = "android")]
-fn play(samples: &[i16]) -> Result<(), String> {
+fn play(samples: &[i16], _stop: &AtomicBool) -> Result<(), String> {
     use ndk::audio::{
         AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode, AudioStreamBuilder,
         AudioStreamState,
@@ -520,7 +538,7 @@ fn play(samples: &[i16]) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn play(_samples: &[i16]) -> Result<(), String> {
+fn play(_samples: &[i16], _stop: &AtomicBool) -> Result<(), String> {
     Err("alert sounds are supported on Linux and Android".into())
 }
 

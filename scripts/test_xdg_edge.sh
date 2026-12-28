@@ -3,6 +3,7 @@
 # Requires KWin, Spectacle, KWayland development files, a C++ compiler,
 # pkg-config, wayland-info, dbus-run-session, curl, jq and English Tesseract.
 # --service runs pet with the shipped hardening under a real systemd user manager.
+# --pause-audio tests layer-shell using an isolated ALSA file sink and a FIFO.
 # The --redraw cases also require rust-gdb with Python.
 set -euo pipefail
 
@@ -212,8 +213,16 @@ EOF
     exit
 fi
 
-desktop=("$PWD/target/debug/pet-desktop" --no-layer-shell --scale 1 --state "$work/pet.json"
-    --no-sound --listen 127.0.0.1:0)
+desktop=("$PWD/target/debug/pet-desktop" --scale 1 --state "$work/pet.json" --listen 127.0.0.1:0)
+if [[ ${2:-} == --pause-audio ]]; then
+    # Block ALSA setup until the test opens the FIFO for reading.
+    mkfifo "$work/chime.raw"
+    export ALSA_CONFIG_PATH="$work/asound.conf" PET_SOUND=1 PET_SOUND_VOLUME=1
+    echo "pcm.!default { type file slave.pcm { type null } file \"$work/chime.raw\" format raw }" \
+        > "$ALSA_CONFIG_PATH"
+else
+    desktop+=(--no-layer-shell --no-sound)
+fi
 if [[ ${2:-} == --service ]]; then
     touch "$work/service"
     properties=()
@@ -268,6 +277,45 @@ toggle_alerts() {
 
 wait_for_resting_pet || { tail "$work/protocol"; exit 1; }
 api=$(awk '/alert API at/ {print $NF}' "$work/app")
+if [[ ${2:-} == --pause-audio ]]; then
+    toggle_layer_alerts() {
+        "$work/click" 836 570 right
+        sleep .4
+        "$work/click" 836 618 left
+        sleep .4
+    }
+    curl -fsS -d 'title=Slow' "$api/v1/alerts" >/dev/null
+    sleep .6
+    toggle_layer_alerts
+    wait_for_resting_pet
+    timeout 5 cat "$work/chime.raw" >"$work/paused.raw"
+    if [[ -s "$work/paused.raw" ]]; then
+        echo 'A chime played after pausing during ALSA setup' >&2
+        exit 1
+    fi
+
+    # Subsequent opens write a regular file. Only resuming may create it.
+    rm "$work/chime.raw"
+    curl -fsS -d 'title=Pending&ttl_seconds=1' "$api/v1/alerts" >/dev/null
+    sleep 1.5
+    test ! -e "$work/chime.raw"
+    curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Slow", "Pending"]'
+    toggle_layer_alerts
+    for attempt in {1..30}; do
+        if [[ -s "$work/chime.raw" ]]; then break; fi
+        sleep .1
+    done
+    test -s "$work/chime.raw"
+
+    # Pause the resumed ringtone and wait past the repeat interval.
+    toggle_layer_alerts
+    wait_for_resting_pet
+    rm "$work/chime.raw"
+    sleep 1.5
+    test ! -e "$work/chime.raw"
+    exit
+fi
+
 # Pause a visible bubble, then queue a second one while the popup is gone.
 # The original must still be first after waiting longer than its TTL.
 curl -fsS -H 'Content-Type: application/json' -d '{"title":"First","ttl_seconds":4}' \

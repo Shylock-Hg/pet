@@ -461,9 +461,14 @@ Run the daemon smoke test with `cargo build -p petd -p petctl` followed by
 uses Python 3.10+ and an isolated ALSA file sink to test a stalled log reader.
 
 For a virtual KWin session, build `pet-desktop` and run
-`scripts/test_xdg_edge.sh`. The script lists its prerequisites. Add `--service`
-to test the shipped desktop unit's hardening and opener handoff with a
-running systemd user manager and recording launchers. With `rust-gdb`,
+`scripts/test_xdg_edge.sh`. The script lists its prerequisites. Use `--pause-audio`
+to test the layer-shell menu with an isolated ALSA output. It delays device
+setup until alerts are paused, checks for silence, then verifies that resuming
+starts the chime and pausing again stops repeats.
+
+Run the script with `--service` to test the shipped desktop unit's hardening
+and opener handoff with a running systemd user manager and recording launchers.
+With `rust-gdb`,
 run it again with `--redraw popup` and `--redraw layer` to queue
 a click during an alert change on each surface. Use `--redraw dismiss` to
 check that a click on the last disappearing bubble leaves a sleeping pet
