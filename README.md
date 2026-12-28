@@ -88,7 +88,8 @@ cargo run -p petctl -- interact cuddle
 
 Drag the pet with the left mouse button to move it, click to cuddle, and
 double-click to feed. Click a bubble to dismiss it, and right-click for the
-action menu. Use *Quit pet* to close the overlay. It never captures keyboard input.
+[action menu](docs/action-menu.png). Use *Quit pet* to close the overlay.
+It never captures keyboard input.
 
 ### If clicking a bubble opens no tab
 

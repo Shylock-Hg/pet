@@ -8,6 +8,7 @@
 //! on every platform and can be snapshot-tested without a display server.
 
 mod animation;
+mod menu;
 
 use animation::{Animation, Clip};
 use fontdue::{Font, FontSettings};
@@ -40,7 +41,7 @@ const SPRITE_HEIGHT: f32 = 252.0;
 // between idle, actions, alerts, and sleep.
 const SPRITE_CROSSFADE_MS: u64 = 180;
 
-const MENU_WIDTH: f32 = 210.0;
+const MENU_WIDTH: f32 = 220.0;
 const MENU_MARGIN: f32 = 6.0;
 const MENU_PAD: f32 = 8.0;
 const MENU_HEADER_HEIGHT: f32 = 30.0;
@@ -459,73 +460,6 @@ impl Renderer {
         let mut pixmap = self.render_scene(scene);
         self.draw_menu(&mut pixmap, menu, true);
         Self::frame(pixmap)
-    }
-
-    fn draw_menu(&self, pixmap: &mut Pixmap, menu: &Menu<'_>, dim_canvas: bool) {
-        let transform = Transform::from_scale(self.scale, self.scale);
-        let layout = self.menu_layout(menu);
-
-        // Dim the canvas so the menu reads clearly against the pet and alerts.
-        if dim_canvas {
-            let dim = rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0);
-            fill_path(pixmap, &dim, color(20, 16, 28, 0.20), transform);
-        }
-
-        let shadow = rounded_rect(
-            layout.x + 2.0,
-            layout.y + 4.0,
-            layout.width,
-            layout.height,
-            13.0,
-        );
-        fill_path(pixmap, &shadow, color(8, 6, 14, 0.32), transform);
-
-        let panel = rounded_rect(layout.x, layout.y, layout.width, layout.height, 13.0);
-        fill_path(pixmap, &panel, color(43, 36, 54, 0.98), transform);
-        stroke_path(pixmap, &panel, color(255, 255, 255, 0.14), 1.0, transform);
-
-        draw_text(
-            pixmap,
-            &self.bold,
-            menu.title,
-            layout.x + MENU_PAD + 2.0,
-            layout.y + MENU_PAD + 6.0,
-            12.5,
-            self.scale,
-            [255, 255, 255],
-            0.72,
-        );
-
-        for (index, label) in menu.items.iter().enumerate() {
-            let Some((x, y, item_width, item_height)) = layout.item_rect(index) else {
-                continue;
-            };
-            if menu.separator_before == Some(index) {
-                if let Some(line) = line_path(
-                    layout.x + MENU_PAD,
-                    y - MENU_SEPARATOR_HEIGHT / 2.0,
-                    layout.x + layout.width - MENU_PAD,
-                    y - MENU_SEPARATOR_HEIGHT / 2.0,
-                ) {
-                    stroke_path(pixmap, &line, color(255, 255, 255, 0.13), 1.0, transform);
-                }
-            }
-            if menu.hovered == Some(index) {
-                let row = rounded_rect(x, y, item_width, item_height, 8.0);
-                fill_path(pixmap, &row, color(255, 255, 255, 0.12), transform);
-            }
-            draw_text(
-                pixmap,
-                &self.regular,
-                label,
-                x + 8.0,
-                y + 6.0,
-                12.0,
-                self.scale,
-                [247, 241, 232],
-                1.0,
-            );
-        }
     }
 
     fn draw_alert(
@@ -2119,6 +2053,51 @@ mod tests {
         }
         assert_eq!(renderer.menu_hit(&menu, 0.0, 0.0), None);
         assert_eq!(layout.item_rect(items.len()), None);
+    }
+
+    #[test]
+    fn desktop_menu_highlights_only_the_hit_row_at_scale() {
+        let renderer = Renderer::new(1.5).unwrap();
+        let scene = Scene {
+            pet: &pet(),
+            alerts: &[],
+            now_ms: 1_000,
+        };
+        let mut menu = Menu {
+            title: "What should we do?",
+            items: &["Dance", "Dismiss all alerts", "Quit pet"],
+            separator_before: Some(1),
+            hovered: None,
+            origin: (LOGICAL_WIDTH, LOGICAL_HEIGHT),
+        };
+        let layout = renderer.menu_layout(&menu);
+        let (x, y, width, height) = layout.item_rect(1).unwrap();
+        let center = x + width / 2.0;
+        assert_eq!(renderer.menu_hit(&menu, center, layout.y + 5.0), None);
+        assert_eq!(
+            renderer.menu_hit(&menu, center, y - MENU_SEPARATOR_HEIGHT / 2.0),
+            None
+        );
+
+        let idle = renderer.render_desktop_controls(&scene, Some(&menu));
+        menu.hovered = renderer.menu_hit(&menu, center, y + height / 2.0);
+        assert_eq!(menu.hovered, Some(1));
+        let popup = renderer.render_desktop_controls(&scene, Some(&menu));
+        let overlay = renderer.render_desktop(&scene, Some(&menu));
+        assert_eq!(popup.rgba()[3], 0);
+        let stride = popup.width as usize;
+        let idle = idle.argb_words();
+        let popup = popup.argb_words();
+        let overlay = overlay.argb_words();
+
+        for index in 0..menu.items.len() {
+            let (_, top, _, _) = layout.item_rect(index).unwrap();
+            let px = (center * renderer.scale()) as usize;
+            let py = ((top + height / 2.0) * renderer.scale()) as usize;
+            let pixel = py * stride + px;
+            assert_eq!(popup[pixel], overlay[pixel]);
+            assert_eq!(popup[pixel] != idle[pixel], index == 1);
+        }
     }
 
     #[test]
