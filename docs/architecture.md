@@ -146,6 +146,21 @@ finish. A slow log reader cannot hold up ringtone starts or cancellations.
 `Notifier::ring_alert` throttles bursts and starts a playback thread that
 repeats the chime for up to 30 seconds or until confirmation.
 
+Pausing the desktop stops all chimes. The service reads the clock under
+the alert locks so a delayed Enable action accounts for intervening arrivals.
+On resume, only the oldest pending bubble rings. The next bubble's timer
+starts when the queue processes a dismissal or eviction. On natural expiry,
+it starts at the previous bubble's deadline, even if the next frame is late.
+
+Each desktop frame checks whether the queue has advanced,
+including when an HTTP request triggered expiry. A change stops the previous
+resumed chime and starts the next one without burst throttling. If the worker
+queue is full, the next frame retries with the current bubble. A push that
+evicts the ringing bubble queues its cancellation before the arrival's
+notification, even while the desktop is waiting for a replacement surface.
+Playback checks the bubble's absolute Unix expiry alongside the monotonic
+30-second limit so time spent in system suspend counts toward bubble expiry.
+
 Linux playback uses the `alsa` crate to write PCM to the system ALSA library;
 no player executable is spawned. Android opens an AAudio output stream directly
 through the NDK. The feature can be disabled with `PET_SOUND=0` or `--no-sound`,
@@ -251,5 +266,8 @@ layers are ready for that next step.
   animation packs to check 12 fps playback, hidden surfaces, monitor changes
   and object ID reuse on a private test compositor. The same script checks
   popup opacity with the pet covered, with and without `wp_presentation`.
+  An isolated ALSA file sink checks for repeats after expiry or eviction
+  followed by a clear while the compositor withholds the replacement
+  surface's configure event.
 - Manual/smoke: desktop app under Xvfb, Android `cargo check` for the target,
   and `petd` + `petctl` end-to-end including persistence on Ctrl-C.

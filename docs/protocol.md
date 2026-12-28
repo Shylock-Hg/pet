@@ -71,6 +71,19 @@ alert is accepted. The chime repeats for up to 30 seconds and stops early when
 the alert is dismissed. Sound is a local frontend setting (`PET_SOUND`,
 `PET_SOUND_VOLUME`, or `--no-sound`) and does not change the HTTP response.
 
+The desktop's **Disable alerts** menu item pauses display, expiry and chimes.
+New alerts still return `201` and join the same 32-entry queue (oldest evicted
+first). Pending alerts count toward `alert_count` and can be listed and
+dismissed as usual.
+
+**Enable alerts** resumes pending bubbles in queue order. Each pending timer
+starts or continues when its bubble reaches the front. With sound enabled,
+the desktop plays that alert's chime until the bubble leaves the front or
+the 30-second limit is reached. While a bubble is waiting,
+`expires_at_ms` is the deadline the alert would have if shown immediately.
+`created_at_ms` always records receipt. Alerts sent while enabled retain
+their usual deadlines measured from receipt.
+
 ### Other accepted bodies
 
 Plain text (title becomes the first line):

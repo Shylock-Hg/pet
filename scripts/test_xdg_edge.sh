@@ -3,6 +3,7 @@
 # Requires KWin, Spectacle, KWayland development files, a C++ compiler,
 # pkg-config, wayland-info, dbus-run-session, curl, jq and English Tesseract.
 # --service runs pet with the shipped hardening under a real systemd user manager.
+# --pause-audio tests layer-shell using an isolated ALSA file sink and a FIFO.
 # The --redraw cases also require rust-gdb with Python.
 set -euo pipefail
 
@@ -212,8 +213,16 @@ EOF
     exit
 fi
 
-desktop=("$PWD/target/debug/pet-desktop" --no-layer-shell --scale 1 --state "$work/pet.json"
-    --no-sound --listen 127.0.0.1:0)
+desktop=("$PWD/target/debug/pet-desktop" --scale 1 --state "$work/pet.json" --listen 127.0.0.1:0)
+if [[ ${2:-} == --pause-audio ]]; then
+    # Block ALSA setup until the test opens the FIFO for reading.
+    mkfifo "$work/chime.raw"
+    export ALSA_CONFIG_PATH="$work/asound.conf" PET_SOUND=1 PET_SOUND_VOLUME=1
+    echo "pcm.!default { type file slave.pcm { type null } file \"$work/chime.raw\" format raw }" \
+        > "$ALSA_CONFIG_PATH"
+else
+    desktop+=(--no-layer-shell --no-sound)
+fi
 if [[ ${2:-} == --service ]]; then
     touch "$work/service"
     properties=()
@@ -254,11 +263,101 @@ wait_for_resting_pet() {
     return 1
 }
 
+choose_menu_row() {
+    "$work/click" 140 126 right
+    sleep .4
+    "$work/click" 140 "$1" left
+    sleep .4
+}
+
+toggle_alerts() {
+    # The bottom three rows stay put when Retry last link appears.
+    choose_menu_row 282
+}
+
 wait_for_resting_pet || { tail "$work/protocol"; exit 1; }
 api=$(awk '/alert API at/ {print $NF}' "$work/app")
-curl -fsS -H 'Content-Type: application/json' -d '{"title":"Build finished","body":"Passed"}' \
+if [[ ${2:-} == --pause-audio ]]; then
+    toggle_layer_alerts() {
+        "$work/click" 836 570 right
+        sleep .4
+        "$work/click" 836 618 left
+        sleep .4
+    }
+    capture_chime() {
+        for attempt in {1..30}; do
+            if [[ -s "$work/chime.raw" ]]; then
+                mv "$work/chime.raw" "$work/$1.raw"
+                return
+            fi
+            sleep .1
+        done
+        echo "Missing chime for $1" >&2
+        return 1
+    }
+    curl -fsS -d 'title=Slow' "$api/v1/alerts" >/dev/null
+    sleep .6
+    toggle_layer_alerts
+    wait_for_resting_pet
+    timeout 5 cat "$work/chime.raw" >"$work/paused.raw"
+    if [[ -s "$work/paused.raw" ]]; then
+        echo 'A chime played after pausing during ALSA setup' >&2
+        exit 1
+    fi
+
+    # Subsequent opens write a regular file. Only resuming may create it.
+    rm "$work/chime.raw"
+    curl -fsS -d 'title=Pending&severity=error&ttl_seconds=1' "$api/v1/alerts" >/dev/null
+    curl -fsS -d 'title=Last&severity=success' "$api/v1/alerts" >/dev/null
+    sleep 1.5
+    test ! -e "$work/chime.raw"
+    curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Slow", "Pending", "Last"]'
+    toggle_layer_alerts
+    capture_chime Slow
+    # Both dismissal and natural expiry should advance to a distinct chime.
+    curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
+    capture_chime Pending
+    capture_chime Last
+    curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Last"]'
+    if cmp -s "$work/Slow.raw" "$work/Pending.raw" ||
+        cmp -s "$work/Pending.raw" "$work/Last.raw" ||
+        cmp -s "$work/Slow.raw" "$work/Last.raw"; then
+        echo 'Expected a different chime for each pending severity' >&2
+        exit 1
+    fi
+
+    # Pause the resumed ringtone and wait past the repeat interval.
+    toggle_layer_alerts
+    wait_for_resting_pet
+    rm -f "$work/chime.raw"
+    sleep 1.5
+    test ! -e "$work/chime.raw"
+    exit
+fi
+
+# Pause a visible bubble, then queue two alerts with equal lifetimes.
+# The original must still be first after waiting longer than all three TTLs.
+curl -fsS -H 'Content-Type: application/json' -d '{"title":"First","ttl_seconds":4}' \
     "$api/v1/alerts" >/dev/null
 sleep .6
+toggle_alerts
+wait_for_resting_pet
+curl -fsS -d 'title=Second&ttl_seconds=3' "$api/v1/alerts" >/dev/null
+curl -fsS -H 'Content-Type: application/json' \
+    -d '{"title":"Build finished","body":"Passed","ttl_seconds":3}' \
+    "$api/v1/alerts" >/dev/null
+sleep 4.2
+wait_for_resting_pet
+curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["First", "Second", "Build finished"]'
+curl -fsS "$api/v1/alerts/history" | jq -e '.alerts == []'
+toggle_alerts
+"$work/click" 130 45 left
+sleep .6
+curl -fsS "$api/v1/alerts/history" | jq -e '.alerts[0] | .title == "First" and .dismissed_at_ms != null'
+curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["Second", "Build finished"]'
+# Let the second expire naturally. The third must still get its own turn.
+sleep 3
+curl -fsS "$api/v1/alerts/history" | jq -e '.alerts[1] | .title == "Second" and .dismissed_at_ms == null'
 spectacle -b -n -f -o "$work/alert.png"
 tesseract "$work/alert.png" "$work/text" --psm 11
 grep -F 'Build finished' "$work/text.txt"
@@ -318,13 +417,27 @@ check_handoff
 history=$(curl -fsS "$api/v1/alerts/history")
 jq -e --arg location "$location" '.alerts[-1].url == $location' <<< "$history"
 
-"$work/click" 140 126 right
-sleep .4
-"$work/click" 140 80 left  # Retry last link
+choose_menu_row 80  # Retry last link
 check_handoff
 test "$(curl -fsS "$api/v1/alerts/history")" = "$history"
-curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
+
+# With all eleven rows present, pausing must leave the queued link intact.
+# Dismiss all should clear both it and a new arrival without opening either.
+toggle_alerts
 wait_for_resting_pet
+pending=$(curl -fsS -H 'Content-Type: application/json' \
+    -d '{"title":"Paused","url":"https://example.invalid/paused"}' "$api/v1/alerts" |
+    jq -er '.alert.id')
+curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" --arg pending "$pending" \
+    '[.alerts[].id] == [$queued.id, $pending]'
+choose_menu_row 307  # Dismiss all alerts
+wait_for_resting_pet
+curl -fsS "$api/v1/alerts/history" | jq -e --argjson queued "$queued" --arg pending "$pending" \
+    '.alerts[-2:] | map(.id) == [$queued.id, $pending] and all(.dismissed_at_ms != null)'
+toggle_alerts
+wait_for_resting_pet
+curl -fsS "$api/v1/alerts" | jq -e '.alerts == []'
+cmp "$work/expected" "$work/opened"
 
 # With the Chrome portal missing, the first click must reach Chrome directly.
 # Restoring the mount switches an explicit retry back to the desktop opener.
@@ -340,10 +453,7 @@ jq -e --arg location "$location" '.alerts[-1].url == $location' <<< "$history"
 curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" '.alerts == [$queued]'
 
 touch "$work/mounted"
-"$work/click" 140 126 right
-sleep .4
-"$work/click" 140 80 left
-sleep .4
+choose_menu_row 80  # Retry last link
 cmp "$work/expected" "$work/flatpak-args"
 printf '%s\n' "$location" | cmp - "$work/opened"
 test ! -e "$work/fallback"
@@ -352,10 +462,7 @@ curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" '.alerts == [$queu
 curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
 wait_for_resting_pet
 
-"$work/click" 140 126 right
-sleep .4
-"$work/click" 140 107 left
-sleep .3
+choose_menu_row 107  # Feed
 curl -fsS "$api/v1/pet" | jq -e '.pet.last_action == "feed"'
 wait_for_resting_pet
 

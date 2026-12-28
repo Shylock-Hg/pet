@@ -2,11 +2,14 @@
 """Run after cargo build --release -p pet-desktop with the 12 fps animation packs."""
 
 from contextlib import contextmanager
+import json
 import os
+from pathlib import Path
 import select
 import socket
 import struct
 import subprocess
+import tempfile
 from time import monotonic
 import urllib.request
 
@@ -271,13 +274,17 @@ class PopupCompositor(Compositor):
 
 
 @contextmanager
-def desktop(*args):
+def desktop(*args, alsa_config=None):
     server, client = socket.socketpair()
     with server, client:
         env = dict(os.environ, WAYLAND_SOCKET=str(client.fileno()), PET_SCALE="1")
         env.pop("PET_API_TOKEN", None)
+        if alsa_config is None:
+            args = (*args, "--no-sound")
+        else:
+            env.update(ALSA_CONFIG_PATH=str(alsa_config), PET_SOUND="1", PET_SOUND_VOLUME="1")
         pet = subprocess.Popen(
-            ["target/release/pet-desktop", "--no-state", "--no-sound", *args],
+            ["target/release/pet-desktop", "--no-state", *args],
             env=env,
             pass_fds=[client.fileno()],
             stdout=subprocess.PIPE,
@@ -289,6 +296,102 @@ def desktop(*args):
         finally:
             pet.terminate()
             pet.wait(timeout=3)
+
+
+class AlertCompositor(Compositor):
+    """Click the alert toggle and leave a replacement layer unconfigured."""
+
+    def __init__(self, sock):
+        super().__init__(sock)
+        self.globals[5] = ("wl_seat", 5)
+        self.globals[6] = ("wp_presentation", 1)
+        self.withhold_configure = False
+        self.replacement = None
+
+    def request(self, obj, opcode, args):
+        match self.objects[obj], opcode:
+            case "wl_registry", 0 if args[0] == 5:
+                super().request(obj, opcode, args)
+                self.event(args[-1], 0, words(1))  # pointer capability
+            case "wl_seat", 0:
+                self.pointer = args[0]
+                self.create(self.pointer, "wl_pointer")
+            case "wp_presentation", 1:
+                self.create(args[1], "wp_presentation_feedback")
+                self.event(args[1], 2)  # discarded
+                self.delete(args[1])
+            case "wl_surface", 6 if obj in self.layers and self.withhold_configure:
+                self.replacement = obj
+            case _:
+                if self.objects[obj] == "zwlr_layer_shell_v1" and opcode == 0:
+                    self.surface = args[1]
+                super().request(obj, opcode, args)
+
+    def toggle(self):
+        # Right-click the resting pet, then click the toggle on the expanded layer.
+        for x, y, button in [(140, 126, 0x111), (200, 282, 0x110)]:
+            self.event(self.pointer, 2, words(1, x * 256, y * 256))  # motion
+            for pressed in (1, 0):
+                self.event(self.pointer, 3, words(2, 1, button, pressed))
+                self.event(self.pointer, 5)  # frame
+            self.run(0.1, visible=False)
+
+
+def check_resumed_audio(*, evict):
+    with tempfile.TemporaryDirectory() as work:
+        pcm = Path(work) / "chime.raw"
+        config = Path(work) / "asound.conf"
+        config.write_text(
+            'pcm.!default { type file slave.pcm { type null } '
+            f'file "{pcm}" format "raw" }}\n'
+        )
+        with desktop("--listen", "127.0.0.1:0", alsa_config=config) as (server, pet):
+            display = AlertCompositor(server)
+            api = pet.stdout.readline().split()[-1] + "/v1/alerts"
+            assert display.run(0.3, visible=False) == 1
+            display.event(display.pointer, 0, words(1, display.surface, 140 * 256, 126 * 256))
+            display.event(display.pointer, 5)
+            display.toggle()
+            count, ttl = (32, 30) if evict else (1, 1)
+            for i in range(count):
+                data = f"title=held-{i}&ttl_seconds={ttl}".encode()
+                with urllib.request.urlopen(api, data, timeout=2):
+                    pass
+            display.run(0.15, visible=False)
+            assert not pcm.exists(), "chime while paused"
+            display.toggle()
+            for _ in range(20):
+                if pcm.exists() and pcm.stat().st_size:
+                    break
+                display.run(0.01, visible=False)
+            else:
+                raise AssertionError("missing initial chime")
+            # A repeat reopens the file, even if the first playback is still draining.
+            pcm.unlink()
+
+            display.withhold_configure = True
+            display.event(display.registry, 1, words(4))  # remove the only output
+            display.globals[7] = display.globals.pop(4)
+            display.advertise(7)
+            assert display.run(0.2, visible=False) == 0
+            assert display.replacement in display.layers
+            if evict:
+                with urllib.request.urlopen(api, b"title=overflow", timeout=2):
+                    pass
+                # The live arrival can ring once before we clear the full queue.
+                assert display.run(0.15, visible=False) == 0
+                clear = urllib.request.Request(api, method="DELETE")
+                with urllib.request.urlopen(clear, timeout=2) as response:
+                    assert json.load(response)["dismissed"] == count
+                pcm.unlink(missing_ok=True)
+            else:
+                assert display.run(0.85, visible=False) == 0
+            with urllib.request.urlopen(api, timeout=2) as response:
+                assert json.load(response)["alerts"] == []
+            assert display.run(1.5 if evict else 0.6, visible=False) == 0
+            case = "eviction and clear" if evict else "expiry"
+            assert not pcm.exists(), f"chime repeated after {case} without configure"
+            print(f"Resumed chime stopped on {case} while the layer was unconfigured")
 
 
 def check_popup(presentation):
@@ -327,6 +430,8 @@ def check_popup(presentation):
 
 
 if __name__ == "__main__":
+    check_resumed_audio(evict=False)
+    check_resumed_audio(evict=True)
     with desktop("--no-http") as (server, _):
         check(Compositor(server))
     for presentation in (True, False):

@@ -7,7 +7,7 @@
 //! background thread so an alert never stalls the UI or HTTP thread, and no
 //! external player program is spawned.
 
-use pet_core::{Alert, Severity};
+use pet_core::{unix_millis, Alert, Severity};
 use std::collections::HashMap;
 use std::env;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,7 +28,7 @@ pub const RING_REPEAT_INTERVAL: Duration = Duration::from_millis(1_200);
 /// Do not start another chime while a previous one is still starting.  This
 /// keeps a burst of alerts from producing a pile of overlapping sounds.
 const MIN_RING_INTERVAL: Duration = Duration::from_millis(160);
-/// While waiting to repeat, check often enough that confirmation feels instant.
+/// Target interval for checking cancellation during Linux playback and between rings.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ATTACK_SECONDS: f64 = 0.006;
 const RELEASE_SECONDS: f64 = 0.035;
@@ -97,6 +97,31 @@ pub struct Notifier {
 struct RingSession {
     token: u64,
     stop: Arc<AtomicBool>,
+    deadline: Instant,
+    expires_at_ms: Option<u64>,
+}
+
+impl RingSession {
+    fn new(token: u64, start: Instant, expires_at_ms: Option<u64>) -> Self {
+        Self {
+            token,
+            stop: Arc::new(AtomicBool::new(false)),
+            deadline: start + RING_DURATION,
+            expires_at_ms,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped_at(Instant::now(), unix_millis())
+    }
+
+    fn stopped_at(&self, now: Instant, wall_ms: u64) -> bool {
+        // Linux Instant pauses during suspend. The bubble's Unix expiry
+        // still advances, even if the desktop cannot draw a frame on wake.
+        self.stop.load(Ordering::SeqCst)
+            || now >= self.deadline
+            || self.expires_at_ms.is_some_and(|end| wall_ms >= end)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -126,13 +151,24 @@ impl Notifier {
     /// [`Notifier::confirm_all`] to stop it, or [`Notifier::ring_alert`] when
     /// the alert id is available so a single alert can be confirmed.
     pub fn ring(&self, severity: Severity) {
-        self.start_ring(String::new(), severity);
+        self.start_ring(String::new(), severity, None);
     }
 
     /// Start a ringtone that repeats for up to [`RING_DURATION`] until the
     /// alert is confirmed with [`Notifier::confirm`].
     pub fn ring_alert(&self, alert: &Alert) {
-        self.start_ring(alert.id.clone(), alert.severity);
+        self.start_ring(alert.id.clone(), alert.severity, None);
+    }
+
+    /// Advance the paused queue without silencing unrelated live alerts.
+    /// A resumed chime bypasses burst throttling and stops at bubble expiry.
+    pub fn resume_alert(&self, previous: Option<&str>, current: Option<&Alert>) {
+        if let Some(id) = previous {
+            self.confirm(id);
+        }
+        if let Some(alert) = current {
+            self.start_ring(alert.id.clone(), alert.severity, Some(alert.expires_at_ms));
+        }
     }
 
     /// Stop the ringtone for one alert.  This is safe to call for alerts that
@@ -147,6 +183,8 @@ impl Notifier {
     /// Stop every active ringtone, for example after clearing all alerts.
     pub fn confirm_all(&self) {
         let mut state = self.lock_state();
+        // A quick pause/resume should not throttle the first resumed alert.
+        state.last_ring = None;
         for (_, session) in state.active.drain() {
             session.stop.store(true, Ordering::SeqCst);
         }
@@ -158,7 +196,7 @@ impl Notifier {
         state
             .active
             .get(alert_id)
-            .is_some_and(|session| !session.stop.load(Ordering::SeqCst))
+            .is_some_and(|session| !session.stopped())
     }
 
     /// Number of alerts whose ringtone is still active.
@@ -167,7 +205,7 @@ impl Notifier {
         state
             .active
             .values()
-            .filter(|session| !session.stop.load(Ordering::SeqCst))
+            .filter(|session| !session.stopped())
             .count()
     }
 
@@ -177,34 +215,30 @@ impl Notifier {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn start_ring(&self, key: String, severity: Severity) {
+    fn start_ring(&self, key: String, severity: Severity, resumed_until_ms: Option<u64>) {
         if !self.config.enabled || self.config.volume <= 0.0 {
             return;
         }
 
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let stop = Arc::new(AtomicBool::new(false));
-        {
-            let mut state = self.lock_state();
-            let now = Instant::now();
-            if state
+        let mut state = self.lock_state();
+        let now = Instant::now();
+        if resumed_until_ms.is_none()
+            && state
                 .last_ring
                 .is_some_and(|previous| now.duration_since(previous) < MIN_RING_INTERVAL)
-            {
-                return;
-            }
-            if let Some(previous) = state.active.remove(&key) {
-                previous.stop.store(true, Ordering::SeqCst);
-            }
-            state.active.insert(
-                key.clone(),
-                RingSession {
-                    token,
-                    stop: Arc::clone(&stop),
-                },
-            );
-            state.last_ring = Some(now);
+        {
+            return;
         }
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let session = RingSession::new(token, now, resumed_until_ms);
+        if session.stopped() {
+            return;
+        }
+        if let Some(previous) = state.active.insert(key.clone(), session.clone()) {
+            previous.stop.store(true, Ordering::SeqCst);
+        }
+        state.last_ring = Some(now);
+        drop(state);
 
         let volume = self.config.volume;
         let state = Arc::clone(&self.state);
@@ -213,7 +247,7 @@ impl Notifier {
             .name("pet-alert-ring".into())
             .spawn(move || {
                 let samples = synthesize(severity, volume);
-                play_ring(&samples, &stop);
+                play_ring(&samples, &session);
                 let mut state = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -239,32 +273,20 @@ impl Notifier {
     }
 }
 
-fn play_ring(samples: &[i16], stop: &AtomicBool) {
-    let deadline = Instant::now() + RING_DURATION;
-    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
-        if let Err(error) = play(samples) {
+fn play_ring(samples: &[i16], session: &RingSession) {
+    while !session.stopped() {
+        if let Err(error) = play(samples, session) {
             report_error_once(&error);
             return;
         }
-        if !wait_for_next_ring(stop, deadline) {
-            return;
+        let next = (Instant::now() + RING_REPEAT_INTERVAL).min(session.deadline);
+        while !session.stopped() {
+            let wait = next.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                break;
+            }
+            thread::sleep(wait.min(CANCEL_POLL_INTERVAL));
         }
-    }
-}
-
-fn wait_for_next_ring(stop: &AtomicBool, deadline: Instant) -> bool {
-    let next = Instant::now() + RING_REPEAT_INTERVAL;
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            return false;
-        }
-        let now = Instant::now();
-        let target = next.min(deadline);
-        if now >= target {
-            return now < deadline;
-        }
-        let wait = target.duration_since(now).min(CANCEL_POLL_INTERVAL);
-        thread::sleep(wait.max(Duration::from_millis(1)));
     }
 }
 
@@ -398,26 +420,30 @@ fn envelope(time: f64, duration: f64) -> f64 {
 }
 
 #[cfg(target_os = "linux")]
-fn play(samples: &[i16]) -> Result<(), String> {
-    linux::play(samples)
-}
+use linux::play;
 
 #[cfg(target_os = "linux")]
 mod linux {
     //! Native Linux playback through the `alsa` crate.
 
-    use super::SAMPLE_RATE;
+    use super::{RingSession, CANCEL_POLL_INTERVAL, SAMPLE_RATE};
     use alsa::pcm::{Access, Format, HwParams, State, PCM};
     use alsa::{Direction, ValueOr};
 
-    pub(super) fn play(samples: &[i16]) -> Result<(), String> {
+    const WRITE_FRAMES: usize =
+        SAMPLE_RATE as usize * CANCEL_POLL_INTERVAL.as_millis() as usize / 1_000;
+
+    pub(super) fn play(samples: &[i16], session: &RingSession) -> Result<(), String> {
         if samples.is_empty() {
             return Ok(());
         }
 
         let mut errors = Vec::new();
         for device in ["default", "pulse", "pipewire", "sysdefault"] {
-            match play_on_device(device, samples) {
+            if session.stopped() {
+                return Ok(());
+            }
+            match play_on_device(device, samples, session) {
                 Ok(()) => return Ok(()),
                 Err(error) => errors.push(format!("{device}: {error}")),
             }
@@ -428,7 +454,7 @@ mod linux {
         ))
     }
 
-    fn play_on_device(device: &str, samples: &[i16]) -> Result<(), String> {
+    fn play_on_device(device: &str, samples: &[i16], session: &RingSession) -> Result<(), String> {
         let pcm = PCM::new(device, Direction::Playback, false)
             .map_err(|error| format!("open: {error}"))?;
         {
@@ -446,6 +472,10 @@ mod linux {
             params
                 .set_access(Access::RWInterleaved)
                 .map_err(|error| format!("access: {error}"))?;
+            // Avoid queuing the entire chime in a blocking write or drain.
+            params
+                .set_buffer_size_near(WRITE_FRAMES as _)
+                .map_err(|error| format!("buffer size: {error}"))?;
             pcm.hw_params(&params)
                 .map_err(|error| format!("apply hardware parameters: {error}"))?;
         }
@@ -454,8 +484,18 @@ mod linux {
             .io_i16()
             .map_err(|error| format!("open stream: {error}"))?;
         let mut written = 0;
-        while written < samples.len() {
-            match stream.writei(&samples[written..]) {
+        loop {
+            // Pausing can race with device setup as well as playback. Discard
+            // buffered sound and never retry a cancelled chime on another device.
+            if session.stopped() {
+                let _ = pcm.drop();
+                return Ok(());
+            }
+            if written == samples.len() {
+                break;
+            }
+            let end = (written + WRITE_FRAMES).min(samples.len());
+            match stream.writei(&samples[written..end]) {
                 Ok(0) => return Err("ALSA accepted zero frames".into()),
                 Ok(count) => written += count,
                 Err(error) => {
@@ -473,7 +513,7 @@ mod linux {
 }
 
 #[cfg(target_os = "android")]
-fn play(samples: &[i16]) -> Result<(), String> {
+fn play(samples: &[i16], _session: &RingSession) -> Result<(), String> {
     use ndk::audio::{
         AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode, AudioStreamBuilder,
         AudioStreamState,
@@ -518,7 +558,7 @@ fn play(samples: &[i16]) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn play(_samples: &[i16]) -> Result<(), String> {
+fn play(_samples: &[i16], _session: &RingSession) -> Result<(), String> {
     Err("alert sounds are supported on Linux and Android".into())
 }
 
@@ -572,6 +612,45 @@ mod tests {
                 ..SoundConfig::default()
             }
         );
+    }
+
+    #[test]
+    fn stopping_all_rings_resets_burst_throttling() {
+        let notifier = Notifier::new(SoundConfig::default());
+        let session = RingSession::new(0, Instant::now(), None);
+        let stop = Arc::clone(&session.stop);
+        {
+            let mut state = notifier.lock_state();
+            state.last_ring = Some(Instant::now());
+            state.active.insert("old".into(), session);
+        }
+        notifier.confirm_all();
+        assert!(stop.load(Ordering::SeqCst));
+        assert_eq!(notifier.active_ring_count(), 0);
+        assert!(notifier.lock_state().last_ring.is_none());
+    }
+
+    #[test]
+    fn suspend_expires_resumed_playback_while_the_monotonic_clock_is_frozen() {
+        let start = Instant::now();
+        let resumed = RingSession::new(1, start, Some(10_000));
+        let live = RingSession::new(2, start, None);
+        assert!(!resumed.stopped_at(start, 0));
+        assert!(resumed.stopped_at(start, 60_000));
+        assert!(!live.stopped_at(start, 60_000));
+        assert!(resumed.stopped_at(start + RING_DURATION, 0));
+        assert!(live.stopped_at(start + RING_DURATION, 0));
+    }
+
+    #[test]
+    fn delayed_resume_notification_cannot_ring_an_expired_bubble() {
+        let notifier = Notifier::new(SoundConfig::default());
+        let expired = pet_core::AlertRequest::info("expired", "")
+            .into_alert(0)
+            .unwrap();
+        notifier.resume_alert(None, Some(&expired));
+        assert!(notifier.lock_state().last_ring.is_none());
+        assert_eq!(notifier.active_ring_count(), 0);
     }
 
     #[test]

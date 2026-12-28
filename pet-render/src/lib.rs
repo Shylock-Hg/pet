@@ -45,7 +45,8 @@ const MENU_WIDTH: f32 = 220.0;
 const MENU_MARGIN: f32 = 6.0;
 const MENU_PAD: f32 = 8.0;
 const MENU_HEADER_HEIGHT: f32 = 30.0;
-const MENU_ITEM_HEIGHT: f32 = 27.0;
+// Leave room for all eleven desktop rows, including the optional link retry.
+const MENU_ITEM_HEIGHT: f32 = 25.0;
 const MENU_SEPARATOR_HEIGHT: f32 = 9.0;
 
 #[derive(Debug, thiserror::Error)]
@@ -2030,11 +2031,11 @@ mod tests {
     #[test]
     fn menu_layout_stays_on_canvas_and_hit_tests_rows() {
         let renderer = Renderer::new(1.0).unwrap();
-        let items = ["Feed", "Play", "Quit pet"];
+        let items = ["Action"; 11];
         let menu = Menu {
             title: "What should we do?",
             items: &items,
-            separator_before: Some(2),
+            separator_before: Some(8),
             hovered: None,
             origin: (10_000.0, 10_000.0),
         };
@@ -2042,7 +2043,7 @@ mod tests {
         assert!(layout.x >= 0.0);
         assert!(layout.y >= 0.0);
         assert!(layout.x + layout.width <= LOGICAL_WIDTH);
-        assert!(layout.y + layout.height <= LOGICAL_HEIGHT);
+        assert!(layout.y + layout.height <= LOGICAL_HEIGHT - MENU_MARGIN);
 
         for index in 0..items.len() {
             let (x, y, width, height) = layout.item_rect(index).unwrap();

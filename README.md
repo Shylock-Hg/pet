@@ -91,6 +91,16 @@ double-click to feed. Click a bubble to dismiss it, and right-click for the
 [action menu](docs/action-menu.png). Use *Quit pet* to close the overlay.
 It never captures keyboard input.
 
+Choose **Disable alerts** to hide bubbles and stop ringing. While paused,
+`petctl alerts` still lists pending alerts and **Dismiss all alerts** clears
+them. The queue holds the newest 32 alerts.
+
+**Enable alerts** shows pending bubbles one at a time, oldest first. Each
+timer resumes when its bubble reaches the front. If sound is on, the chime
+starts then too. Existing alerts keep their remaining time, and alerts
+received during the pause get their full display time. Alerts start enabled
+each time you launch the desktop app.
+
 ### If clicking a bubble opens no tab
 
 Clicking a linked bubble dismisses it immediately and asks the desktop to open
@@ -455,9 +465,14 @@ Run the daemon smoke test with `cargo build -p petd -p petctl` followed by
 uses Python 3.10+ and an isolated ALSA file sink to test a stalled log reader.
 
 For a virtual KWin session, build `pet-desktop` and run
-`scripts/test_xdg_edge.sh`. The script lists its prerequisites. Add `--service`
-to test the shipped desktop unit's hardening and opener handoff with a
-running systemd user manager and recording launchers. With `rust-gdb`,
+`scripts/test_xdg_edge.sh`. The script lists its prerequisites. Use `--pause-audio`
+to test the layer-shell menu with an isolated ALSA output. It delays device
+setup until alerts are paused, checks for silence, then verifies that resuming
+starts the chime and pausing again stops repeats.
+
+Run the script with `--service` to test the shipped desktop unit's hardening
+and opener handoff with a running systemd user manager and recording launchers.
+With `rust-gdb`,
 run it again with `--redraw popup` and `--redraw layer` to queue
 a click during an alert change on each surface. Use `--redraw dismiss` to
 check that a click on the last disappearing bubble leaves a sleeping pet
