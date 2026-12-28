@@ -254,11 +254,16 @@ wait_for_resting_pet() {
     return 1
 }
 
-toggle_alerts() {
+choose_menu_row() {
     "$work/click" 140 126 right
     sleep .4
-    "$work/click" 140 282 left
+    "$work/click" 140 "$1" left
     sleep .4
+}
+
+toggle_alerts() {
+    # The bottom three rows stay put when Retry last link appears.
+    choose_menu_row 282
 }
 
 wait_for_resting_pet || { tail "$work/protocol"; exit 1; }
@@ -339,13 +344,27 @@ check_handoff
 history=$(curl -fsS "$api/v1/alerts/history")
 jq -e --arg location "$location" '.alerts[-1].url == $location' <<< "$history"
 
-"$work/click" 140 126 right
-sleep .4
-"$work/click" 140 80 left  # Retry last link
+choose_menu_row 80  # Retry last link
 check_handoff
 test "$(curl -fsS "$api/v1/alerts/history")" = "$history"
-curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
+
+# With all eleven rows present, pausing must leave the queued link intact.
+# Dismiss all should clear both it and a new arrival without opening either.
+toggle_alerts
 wait_for_resting_pet
+pending=$(curl -fsS -H 'Content-Type: application/json' \
+    -d '{"title":"Paused","url":"https://example.invalid/paused"}' "$api/v1/alerts" |
+    jq -er '.alert.id')
+curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" --arg pending "$pending" \
+    '[.alerts[].id] == [$queued.id, $pending]'
+choose_menu_row 307  # Dismiss all alerts
+wait_for_resting_pet
+curl -fsS "$api/v1/alerts/history" | jq -e --argjson queued "$queued" --arg pending "$pending" \
+    '.alerts[-2:] | map(.id) == [$queued.id, $pending] and all(.dismissed_at_ms != null)'
+toggle_alerts
+wait_for_resting_pet
+curl -fsS "$api/v1/alerts" | jq -e '.alerts == []'
+cmp "$work/expected" "$work/opened"
 
 # With the Chrome portal missing, the first click must reach Chrome directly.
 # Restoring the mount switches an explicit retry back to the desktop opener.
@@ -361,10 +380,7 @@ jq -e --arg location "$location" '.alerts[-1].url == $location' <<< "$history"
 curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" '.alerts == [$queued]'
 
 touch "$work/mounted"
-"$work/click" 140 126 right
-sleep .4
-"$work/click" 140 80 left
-sleep .4
+choose_menu_row 80  # Retry last link
 cmp "$work/expected" "$work/flatpak-args"
 printf '%s\n' "$location" | cmp - "$work/opened"
 test ! -e "$work/fallback"
@@ -373,10 +389,7 @@ curl -fsS "$api/v1/alerts" | jq -e --argjson queued "$queued" '.alerts == [$queu
 curl -fsS -X POST "$api/v1/alerts/dismiss" | jq -e '.ok'
 wait_for_resting_pet
 
-"$work/click" 140 126 right
-sleep .4
-"$work/click" 140 107 left
-sleep .3
+choose_menu_row 107  # Feed
 curl -fsS "$api/v1/pet" | jq -e '.pet.last_action == "feed"'
 wait_for_resting_pet
 
