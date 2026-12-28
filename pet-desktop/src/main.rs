@@ -58,18 +58,25 @@ use std::time::Duration;
 
 const APP_ID: &str = "me.shylock.Pet";
 const MENU_TITLE: &str = "What should we do?";
-const MENU_ITEMS: [&str; 10] = [
-    "Retry last link",
-    "Feed",
-    "Play",
-    "Cuddle",
-    "Nap",
-    "Wake",
-    "Clean",
-    "Dance",
-    "Dismiss all alerts",
-    "Quit pet",
-];
+const MENU_ITEMS: [&str; 11] = menu_items("Disable alerts");
+const PAUSED_MENU_ITEMS: [&str; 11] = menu_items("Enable alerts");
+
+const fn menu_items(toggle: &'static str) -> [&'static str; 11] {
+    [
+        "Retry last link",
+        "Feed",
+        "Play",
+        "Cuddle",
+        "Nap",
+        "Wake",
+        "Clean",
+        "Dance",
+        toggle,
+        "Dismiss all alerts",
+        "Quit pet",
+    ]
+}
+
 const MENU_ACTIONS: [Action; 7] = [
     Action::Feed,
     Action::Play,
@@ -199,7 +206,8 @@ fn run() -> Result<(), String> {
     let service = Arc::new(
         Service::new(pet)
             .with_notifier(move |alert| ring_notifier.ring_alert(alert))
-            .with_dismiss_notifier(move |alert| confirm_notifier.confirm(&alert.id)),
+            .with_dismiss_notifier(move |alert| confirm_notifier.confirm(&alert.id))
+            .with_pause_notifier(move || notifier.confirm_all()),
     );
     let stopping = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&stopping);
@@ -368,11 +376,15 @@ impl LastLink {
     }
 
     fn menu(&self, open: OpenMenu) -> Menu<'static> {
-        let items = &MENU_ITEMS[self.first_row()..];
+        let rows = if open.alerts_enabled {
+            &MENU_ITEMS
+        } else {
+            &PAUSED_MENU_ITEMS
+        };
         Menu {
             title: MENU_TITLE,
-            items,
-            separator_before: Some(items.len() - 2),
+            items: &rows[self.first_row()..],
+            separator_before: Some(MENU_ACTIONS.len() + 1 - self.first_row()),
             hovered: open.hovered,
             origin: open.origin,
         }
@@ -382,8 +394,9 @@ impl LastLink {
         match index.checked_add(self.first_row())? {
             0 => self.0.as_deref().map(MenuChoice::Retry),
             row @ 1..=7 => Some(MenuChoice::Interact(MENU_ACTIONS[row - 1])),
-            8 => Some(MenuChoice::DismissAll),
-            9 => Some(MenuChoice::Quit),
+            8 => Some(MenuChoice::ToggleAlerts),
+            9 => Some(MenuChoice::DismissAll),
+            10 => Some(MenuChoice::Quit),
             _ => None,
         }
     }
@@ -393,12 +406,14 @@ impl LastLink {
 enum MenuChoice<'a> {
     Retry(&'a str),
     Interact(Action),
+    ToggleAlerts,
     DismissAll,
     Quit,
 }
 
 #[derive(Clone, Copy)]
 struct OpenMenu {
+    alerts_enabled: bool,
     origin: (f32, f32),
     hovered: Option<usize>,
 }
@@ -668,6 +683,7 @@ impl App {
             Some(MenuChoice::Interact(action)) => {
                 self.service.interact(action, now);
             }
+            Some(MenuChoice::ToggleAlerts) => self.service.toggle_alerts(now),
             Some(MenuChoice::DismissAll) => {
                 self.service.clear_alerts(now);
             }
@@ -740,11 +756,10 @@ impl App {
             self.service.tick(now);
             return Ok(());
         }
-        // snapshot also ticks the pet and prunes expired alerts.
-        let state = self.service.snapshot(now);
+        let (pet, alerts) = self.service.display_snapshot(now);
         let scene = Scene {
-            pet: &state.pet,
-            alerts: &state.alerts,
+            pet: &pet,
+            alerts: &alerts,
             now_ms: now,
         };
         // Input and changes to the visible alert or queue badge can require
@@ -1261,7 +1276,8 @@ impl PointerHandler for App {
                     }
                     let now = unix_millis();
                     if button == BTN_RIGHT {
-                        self.menu = self.menu.is_none().then_some(OpenMenu {
+                        self.menu = self.menu.is_none().then(|| OpenMenu {
+                            alerts_enabled: self.service.alerts_enabled(),
                             origin: (x, y),
                             hovered: None,
                         });
@@ -1395,7 +1411,8 @@ fn print_help() {
          \n\
          Drag the pet with the left mouse button to move it, click to cuddle,\n\
          double-click to feed, click a bubble to dismiss it, and right-click for\n\
-         the action menu. Clicking a linked bubble asks the desktop to open it.\n\
+         the action menu. 'Disable alerts' holds bubbles and chimes until you\n\
+         choose 'Enable alerts'. Clicking a linked bubble asks the desktop to open it.\n\
          If no tab appears, choose 'Retry last link' or copy an earlier URL\n\
          from 'petctl history'. Retry remembers the last link until pet exits.\n\
          The pet never captures keyboard input. Use the 'Quit pet' menu\n\
@@ -1414,10 +1431,12 @@ mod tests {
     fn menu_rows_match_choices_with_and_without_a_link() {
         for url in [None, Some("https://example.org")] {
             let link = LastLink(url.map(String::from));
-            let menu = link.menu(OpenMenu {
+            let open = OpenMenu {
+                alerts_enabled: true,
                 origin: (0., 0.),
                 hovered: None,
-            });
+            };
+            let menu = link.menu(open);
             let offset = usize::from(url.is_some());
             if let Some(url) = url {
                 assert_eq!(menu.items[0], "Retry last link");
@@ -1429,10 +1448,19 @@ mod tests {
             }
             let end = offset + MENU_ACTIONS.len();
             assert_eq!(menu.separator_before, Some(end));
-            assert_eq!(&menu.items[end..], ["Dismiss all alerts", "Quit pet"]);
-            assert_eq!(link.choice(end), Some(MenuChoice::DismissAll));
-            assert_eq!(link.choice(end + 1), Some(MenuChoice::Quit));
-            assert_eq!(link.choice(end + 2), None);
+            assert_eq!(
+                &menu.items[end..],
+                ["Disable alerts", "Dismiss all alerts", "Quit pet"]
+            );
+            let paused = link.menu(OpenMenu {
+                alerts_enabled: false,
+                ..open
+            });
+            assert_eq!(paused.items[end], "Enable alerts");
+            assert_eq!(link.choice(end), Some(MenuChoice::ToggleAlerts));
+            assert_eq!(link.choice(end + 1), Some(MenuChoice::DismissAll));
+            assert_eq!(link.choice(end + 2), Some(MenuChoice::Quit));
+            assert_eq!(link.choice(end + 3), None);
         }
     }
 

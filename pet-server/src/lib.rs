@@ -24,7 +24,7 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 // Enough for a full queue of starts and a bulk dismissal.
 const NOTIFICATION_BACKLOG: usize = 64;
 
-/// Optional callback invoked after a new alert has been queued.
+/// Optional callback invoked when an alert is ready for delivery.
 ///
 /// Notifications run in queue order on a worker, outside the state lock.
 /// Keep callbacks short and avoid submitting alert changes from a callback.
@@ -38,6 +38,7 @@ pub struct Service {
     started_at_ms: u64,
     notifier: Option<AlertNotifier>,
     dismiss_notifier: Option<AlertNotifier>,
+    pause_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Service {
@@ -48,6 +49,7 @@ impl std::fmt::Debug for Service {
             .field("started_at_ms", &self.started_at_ms)
             .field("notifier", &self.notifier.is_some())
             .field("dismiss_notifier", &self.dismiss_notifier.is_some())
+            .field("pause_notifier", &self.pause_notifier.is_some())
             .finish()
     }
 }
@@ -58,21 +60,29 @@ struct Inner {
     alerts: AlertCenter,
 }
 
+type Notification = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 struct Notifications {
-    sender: Option<mpsc::SyncSender<(AlertNotifier, Alert)>>,
+    sender: Option<mpsc::SyncSender<Notification>>,
 }
 
 impl Notifications {
     fn notify(&mut self, callback: &Option<AlertNotifier>, alert: &Alert) {
         let Some(callback) = callback else { return };
+        let callback = Arc::clone(callback);
+        let alert = alert.clone();
+        self.enqueue(Box::new(move || callback(&alert)));
+    }
+
+    fn enqueue(&mut self, notification: Notification) {
         if self.sender.is_none() {
-            let (tx, rx) = mpsc::sync_channel::<(AlertNotifier, Alert)>(NOTIFICATION_BACKLOG);
+            let (tx, rx) = mpsc::sync_channel::<Notification>(NOTIFICATION_BACKLOG);
             if let Err(error) = thread::Builder::new()
                 .name("pet-notifications".into())
                 .spawn(move || {
-                    for (callback, alert) in rx {
-                        callback(&alert);
+                    for notify in rx {
+                        notify();
                     }
                 })
             {
@@ -84,7 +94,7 @@ impl Notifications {
         if self
             .sender
             .as_ref()
-            .is_some_and(|sender| sender.send((Arc::clone(callback), alert.clone())).is_err())
+            .is_some_and(|sender| sender.send(notification).is_err())
         {
             eprintln!("pet-server: notification worker stopped");
             self.sender = None;
@@ -120,12 +130,11 @@ impl Service {
             started_at_ms: unix_millis(),
             notifier: None,
             dismiss_notifier: None,
+            pause_notifier: None,
         }
     }
 
-    /// Install a callback that is invoked whenever an alert is successfully
-    /// queued.  Frontends use this to start an alert ringtone; tests can leave
-    /// it unset so they stay silent.
+    /// Start a ringtone on delivery, including when pending alerts resume.
     pub fn with_notifier(mut self, notifier: impl Fn(&Alert) + Send + Sync + 'static) -> Self {
         self.notifier = Some(Arc::new(notifier));
         self
@@ -141,8 +150,23 @@ impl Service {
         self
     }
 
+    /// Silence all ringtones on pause, including ones that outlived their
+    /// bubbles. Run in delivery order so a delayed start cannot escape it.
+    pub fn with_pause_notifier(mut self, notifier: impl Fn() + Send + Sync + 'static) -> Self {
+        self.pause_notifier = Some(Arc::new(notifier));
+        self
+    }
+
     pub fn default_pet() -> Self {
         Self::new(Pet::default_at(unix_millis()))
+    }
+
+    /// Unlike the HTTP snapshot, this excludes pending alerts and uses
+    /// display time for the renderer without pausing the pet's simulation.
+    pub fn display_snapshot(&self, now_ms: u64) -> (Pet, Vec<Alert>) {
+        let mut inner = self.inner.lock().expect("pet state mutex poisoned");
+        inner.pet.tick(now_ms);
+        (inner.pet.clone(), inner.alerts.for_display(now_ms))
     }
 
     pub fn snapshot(&self, now_ms: u64) -> StateSnapshot {
@@ -185,22 +209,54 @@ impl Service {
         (notifications, inner)
     }
 
+    pub fn alerts_enabled(&self) -> bool {
+        let inner = self.inner.lock().expect("pet state mutex poisoned");
+        !inner.alerts.is_paused()
+    }
+
+    pub fn toggle_alerts(&self, now_ms: u64) {
+        let (mut notifications, mut inner) = self.alert_change();
+        let pause = !inner.alerts.is_paused();
+        inner.alerts.set_paused(pause, now_ms);
+        if pause {
+            drop(inner);
+            if let Some(callback) = self.pause_notifier.clone() {
+                notifications.enqueue(Box::new(move || callback()));
+            }
+        } else {
+            let alerts = inner.alerts.active(now_ms);
+            drop(inner);
+            for alert in &alerts {
+                notifications.notify(&self.notifier, alert);
+            }
+        }
+    }
+
     pub fn push_alert(&self, request: AlertRequest, now_ms: u64) -> Result<Alert, AlertError> {
         let (mut notifications, mut inner) = self.alert_change();
         inner.pet.tick(now_ms);
         let alert = inner.alerts.push(request, now_ms)?;
-        drop(inner);
-        notifications.notify(&self.notifier, &alert);
+        if !inner.alerts.is_paused() {
+            drop(inner);
+            notifications.notify(&self.notifier, &alert);
+        }
         Ok(alert)
     }
 
     pub fn dismiss_alert(&self, id: &str, now_ms: u64) -> bool {
-        self.dismiss_active(id, now_ms).is_some()
+        self.dismiss_one(id, now_ms, false).is_some()
     }
 
-    /// Return the exact alert the user saw, or nothing if it has gone away.
+    /// Return the exact alert the user saw, or nothing if it is now hidden.
     pub fn dismiss_active(&self, id: &str, now_ms: u64) -> Option<Alert> {
+        self.dismiss_one(id, now_ms, true)
+    }
+
+    fn dismiss_one(&self, id: &str, now_ms: u64, visible_only: bool) -> Option<Alert> {
         let (mut notifications, mut inner) = self.alert_change();
+        if visible_only && inner.alerts.is_paused() {
+            return None;
+        }
         let alert = inner.alerts.dismiss_one(id, now_ms)?;
         drop(inner);
         notifications.notify(&self.dismiss_notifier, &alert);
@@ -844,6 +900,54 @@ mod tests {
             .unwrap();
         let payload = response.split("\r\n\r\n").nth(1).unwrap_or("{}");
         (status, serde_json::from_str(payload).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn toggle_holds_bubbles_and_ringtones_but_allows_explicit_dismissal() {
+        let (send, events) = mpsc::channel();
+        let ring = send.clone();
+        let pause = send.clone();
+        let service = Service::new(Pet::default_at(0))
+            .with_notifier(move |alert| ring.send(format!("ring {}", alert.title)).unwrap())
+            .with_pause_notifier(move || pause.send("silence".into()).unwrap())
+            .with_dismiss_notifier(move |alert| {
+                send.send(format!("stop {}", alert.title)).unwrap()
+            });
+        let push = |title, now| {
+            service
+                .push_alert(AlertRequest::info(title, ""), now)
+                .unwrap()
+        };
+        let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        assert!(service.alerts_enabled());
+        let first = push("first", 0);
+        service.toggle_alerts(500);
+        assert!(!service.alerts_enabled());
+        assert_eq!(next(), "ring first");
+        assert_eq!(next(), "silence");
+        let second = push("second", 1_000);
+        let cancelled = push("cancelled", 2_000);
+        let (pet, shown) = service.display_snapshot(90_000);
+        assert_eq!(pet.last_tick_ms, 90_000);
+        assert!(shown.is_empty());
+        assert_eq!(service.snapshot(90_000).server.alert_count, 3);
+        assert!(service.alert_history(90_000).is_empty());
+        assert!(service.dismiss_active(&first.id, 90_000).is_none());
+        assert!(service.dismiss_alert(&cancelled.id, 90_000));
+        // The dismissal is an ordered barrier: neither pending push rang.
+        assert_eq!(next(), "stop cancelled");
+
+        service.toggle_alerts(100_000);
+        assert!(service.alerts_enabled());
+        let (_, shown) = service.display_snapshot(100_000);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].id, first.id);
+        assert_eq!(shown[1].id, second.id);
+        assert_eq!(next(), "ring first");
+        assert_eq!(next(), "ring second");
+        assert!(service.dismiss_active(&first.id, 100_001).is_some());
+        assert_eq!(next(), "stop first");
     }
 
     #[test]

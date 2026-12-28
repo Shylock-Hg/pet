@@ -3,11 +3,20 @@ use pet_alert::{Alert, AlertError, AlertRequest};
 const MAX_QUEUED_ALERTS: usize = 32;
 const MAX_HISTORY: usize = 64;
 
+#[derive(Debug, Clone)]
+struct QueuedAlert {
+    alert: Alert,
+    // The renderer measures age and fade against display time, but the API
+    // and history must keep the original receipt timestamp.
+    display_start_ms: u64,
+}
+
 /// Alert queue with expiry and a small dismissed history.
 #[derive(Debug, Clone, Default)]
 pub struct AlertCenter {
-    queued: Vec<Alert>,
+    queued: Vec<QueuedAlert>,
     history: Vec<Alert>,
+    paused_at_ms: Option<u64>,
 }
 
 impl AlertCenter {
@@ -20,27 +29,72 @@ impl AlertCenter {
         self.prune(now_ms);
         if self.queued.len() >= MAX_QUEUED_ALERTS {
             let oldest = self.queued.remove(0);
-            self.remember(oldest);
+            self.remember(oldest.alert);
         }
-        self.queued.push(alert.clone());
+        self.queued.push(QueuedAlert {
+            alert: alert.clone(),
+            display_start_ms: now_ms,
+        });
         Ok(alert)
     }
 
-    /// Return every non-expired, non-dismissed alert, oldest first.  Expired
-    /// alerts are moved into history as a side effect.
+    pub fn is_paused(&self) -> bool {
+        self.paused_at_ms.is_some()
+    }
+
+    pub fn set_paused(&mut self, paused: bool, now_ms: u64) {
+        if self.is_paused() != paused {
+            // Expire stale entries before pausing, or account for the last
+            // stretch of paused time before resuming.
+            self.prune(now_ms);
+            self.paused_at_ms = paused.then_some(now_ms);
+        }
+    }
+
+    /// The API can still list and dismiss pending alerts during a pause.
     pub fn active(&mut self, now_ms: u64) -> Vec<Alert> {
         self.prune(now_ms);
-        self.queued.clone()
+        self.queued
+            .iter()
+            .map(|entry| entry.alert.clone())
+            .collect()
+    }
+
+    /// Display only: exclude paused time from the bubble fade and animation.
+    pub fn for_display(&mut self, now_ms: u64) -> Vec<Alert> {
+        if self.is_paused() {
+            return Vec::new();
+        }
+        self.prune(now_ms);
+        self.queued
+            .iter()
+            .map(|entry| Alert {
+                created_at_ms: entry.display_start_ms,
+                ..entry.alert.clone()
+            })
+            .collect()
     }
 
     /// Expiry is independent of reads and never counts as a confirmation.
     pub fn prune(&mut self, now_ms: u64) {
+        if let Some(since) = &mut self.paused_at_ms {
+            // Every insertion advances the clock first, so only alerts that
+            // were already queued receive this interval. API deadlines show
+            // when the alert would expire if resumed now.
+            let elapsed = now_ms.saturating_sub(*since);
+            for entry in &mut self.queued {
+                entry.display_start_ms = entry.display_start_ms.saturating_add(elapsed);
+                entry.alert.expires_at_ms = entry.alert.expires_at_ms.saturating_add(elapsed);
+            }
+            *since = (*since).max(now_ms);
+            return;
+        }
         let expired: Vec<_> = self
             .queued
-            .extract_if(.., |alert| !alert.is_active(now_ms))
+            .extract_if(.., |entry| !entry.alert.is_active(now_ms))
             .collect();
-        for alert in expired {
-            self.remember(alert);
+        for entry in expired {
+            self.remember(entry.alert);
         }
     }
 
@@ -51,8 +105,8 @@ impl AlertCenter {
     /// Dismiss one alert and return it, so callers can stop its ringtone.
     pub fn dismiss_one(&mut self, id: &str, now_ms: u64) -> Option<Alert> {
         self.prune(now_ms);
-        if let Some(index) = self.queued.iter().position(|alert| alert.id == id) {
-            let mut alert = self.queued.remove(index);
+        if let Some(index) = self.queued.iter().position(|entry| entry.alert.id == id) {
+            let mut alert = self.queued.remove(index).alert;
             alert.dismissed_at_ms = Some(now_ms);
             self.remember(alert.clone());
             Some(alert)
@@ -66,7 +120,7 @@ impl AlertCenter {
         if self.queued.is_empty() {
             return None;
         }
-        let mut alert = self.queued.remove(0);
+        let mut alert = self.queued.remove(0).alert;
         alert.dismissed_at_ms = Some(now_ms);
         self.remember(alert.clone());
         Some(alert)
@@ -82,7 +136,8 @@ impl AlertCenter {
         self.prune(now_ms);
         let drained = std::mem::take(&mut self.queued);
         let mut dismissed = Vec::with_capacity(drained.len());
-        for mut alert in drained {
+        for entry in drained {
+            let mut alert = entry.alert;
             alert.dismissed_at_ms = Some(now_ms);
             self.remember(alert.clone());
             dismissed.push(alert);
@@ -123,6 +178,41 @@ mod tests {
         assert_eq!(active[0].id, second.id);
         assert_eq!(center.active(30_000).len(), 0);
         assert_eq!(center.history().len(), 2);
+    }
+
+    #[test]
+    fn pause_freezes_remaining_time_and_preserves_receipt_times() {
+        let mut center = AlertCenter::new();
+        let short = |title| AlertRequest {
+            ttl_seconds: Some(1),
+            ..AlertRequest::info(title, "")
+        };
+        let expired = center.push(short("expired"), 0).unwrap();
+        let first = center.push(short("first"), 500).unwrap();
+        center.set_paused(true, 1_000);
+        let second = center.push(short("second"), 60_000).unwrap();
+        assert!(center.for_display(90_000).is_empty());
+        let pending = center.active(120_000);
+        assert_eq!(pending[0].expires_at_ms, 120_500);
+        assert_eq!(pending[1].expires_at_ms, 121_000);
+        assert_eq!(center.history().len(), 1);
+        assert_eq!(center.history()[0].id, expired.id);
+
+        center.set_paused(false, 180_000);
+        let shown = center.for_display(180_000);
+        assert_eq!(shown[0].id, first.id);
+        assert_eq!(shown[0].remaining_fraction(180_000), 0.5);
+        assert_eq!(shown[1].id, second.id);
+        assert_eq!(shown[1].age_ms(180_000), 0);
+        assert_eq!(shown[1].remaining_fraction(180_000), 1.0);
+
+        center.set_paused(true, 180_250);
+        center.set_paused(false, 200_000);
+        assert_eq!(center.active(200_249).len(), 2);
+        assert_eq!(center.active(200_250)[0].id, second.id);
+        assert!(center.active(200_750).is_empty());
+        assert_eq!(center.history()[1].created_at_ms, first.created_at_ms);
+        assert_eq!(center.history()[2].created_at_ms, second.created_at_ms);
     }
 
     #[test]
@@ -167,14 +257,21 @@ mod tests {
     }
 
     #[test]
-    fn queue_is_bounded() {
-        let mut center = AlertCenter::new();
-        for i in 0..(MAX_QUEUED_ALERTS + 5) {
-            center
-                .push(AlertRequest::info(format!("alert {i}"), "body"), 0)
-                .unwrap();
+    fn queue_is_bounded_even_when_paused() {
+        for paused in [false, true] {
+            let mut center = AlertCenter::new();
+            center.set_paused(paused, 0);
+            for i in 0..(MAX_QUEUED_ALERTS + 5) {
+                center
+                    .push(AlertRequest::info(format!("alert {i}"), "body"), 0)
+                    .unwrap();
+            }
+            assert_eq!(center.queued_count(), MAX_QUEUED_ALERTS);
+            assert_eq!(center.history().len(), 5);
+            assert_eq!(center.dismiss_oldest(1).unwrap().title, "alert 5");
+            assert_eq!(center.clear(2), MAX_QUEUED_ALERTS - 1);
+            center.set_paused(false, 3);
+            assert!(center.for_display(3).is_empty());
         }
-        assert_eq!(center.queued_count(), MAX_QUEUED_ALERTS);
-        assert!(center.history().len() >= 5);
     }
 }

@@ -147,6 +147,8 @@ impl Notifier {
     /// Stop every active ringtone, for example after clearing all alerts.
     pub fn confirm_all(&self) {
         let mut state = self.lock_state();
+        // A quick pause/resume should not throttle the first resumed alert.
+        state.last_ring = None;
         for (_, session) in state.active.drain() {
             session.stop.store(true, Ordering::SeqCst);
         }
@@ -572,6 +574,27 @@ mod tests {
                 ..SoundConfig::default()
             }
         );
+    }
+
+    #[test]
+    fn stopping_all_rings_resets_burst_throttling() {
+        let notifier = Notifier::new(SoundConfig::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = notifier.lock_state();
+            state.last_ring = Some(Instant::now());
+            state.active.insert(
+                "old".into(),
+                RingSession {
+                    token: 0,
+                    stop: stop.clone(),
+                },
+            );
+        }
+        notifier.confirm_all();
+        assert!(stop.load(Ordering::SeqCst));
+        assert_eq!(notifier.active_ring_count(), 0);
+        assert!(notifier.lock_state().last_ring.is_none());
     }
 
     #[test]

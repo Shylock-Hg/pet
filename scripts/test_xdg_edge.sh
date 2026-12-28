@@ -254,11 +254,32 @@ wait_for_resting_pet() {
     return 1
 }
 
+toggle_alerts() {
+    "$work/click" 140 126 right
+    sleep .4
+    "$work/click" 140 282 left
+    sleep .4
+}
+
 wait_for_resting_pet || { tail "$work/protocol"; exit 1; }
 api=$(awk '/alert API at/ {print $NF}' "$work/app")
-curl -fsS -H 'Content-Type: application/json' -d '{"title":"Build finished","body":"Passed"}' \
+# Pause a visible bubble, then queue a second one while the popup is gone.
+# The original must still be first after waiting longer than its TTL.
+curl -fsS -H 'Content-Type: application/json' -d '{"title":"First","ttl_seconds":4}' \
     "$api/v1/alerts" >/dev/null
 sleep .6
+toggle_alerts
+wait_for_resting_pet
+curl -fsS -H 'Content-Type: application/json' -d '{"title":"Build finished","body":"Passed"}' \
+    "$api/v1/alerts" >/dev/null
+sleep 4.2
+wait_for_resting_pet
+curl -fsS "$api/v1/alerts" | jq -e '.alerts | map(.title) == ["First", "Build finished"]'
+curl -fsS "$api/v1/alerts/history" | jq -e '.alerts == []'
+toggle_alerts
+"$work/click" 130 45 left
+sleep .6
+curl -fsS "$api/v1/alerts/history" | jq -e '.alerts[0] | .title == "First" and .dismissed_at_ms != null'
 spectacle -b -n -f -o "$work/alert.png"
 tesseract "$work/alert.png" "$work/text" --psm 11
 grep -F 'Build finished' "$work/text.txt"
