@@ -907,8 +907,17 @@ mod tests {
         let (send, events) = mpsc::channel();
         let ring = send.clone();
         let pause = send.clone();
+        // Hold the first start until both toggles have been processed, so
+        // the worker must order silence between the old and resumed starts.
+        let (release, wait) = mpsc::channel();
+        let first_start = Mutex::new(Some(wait));
         let service = Service::new(Pet::default_at(0))
-            .with_notifier(move |alert| ring.send(format!("ring {}", alert.title)).unwrap())
+            .with_notifier(move |alert| {
+                if let Some(wait) = first_start.lock().unwrap().take() {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                ring.send(format!("ring {}", alert.title)).unwrap()
+            })
             .with_pause_notifier(move || pause.send("silence".into()).unwrap())
             .with_dismiss_notifier(move |alert| {
                 send.send(format!("stop {}", alert.title)).unwrap()
@@ -924,8 +933,6 @@ mod tests {
         let first = push("first", 0);
         service.toggle_alerts(500);
         assert!(!service.alerts_enabled());
-        assert_eq!(next(), "ring first");
-        assert_eq!(next(), "silence");
         let second = push("second", 1_000);
         let cancelled = push("cancelled", 2_000);
         let (pet, shown) = service.display_snapshot(90_000);
@@ -935,15 +942,16 @@ mod tests {
         assert!(service.alert_history(90_000).is_empty());
         assert!(service.dismiss_active(&first.id, 90_000).is_none());
         assert!(service.dismiss_alert(&cancelled.id, 90_000));
-        // The dismissal is an ordered barrier: neither pending push rang.
-        assert_eq!(next(), "stop cancelled");
-
         service.toggle_alerts(100_000);
         assert!(service.alerts_enabled());
         let (_, shown) = service.display_snapshot(100_000);
         assert_eq!(shown.len(), 2);
         assert_eq!(shown[0].id, first.id);
         assert_eq!(shown[1].id, second.id);
+        release.send(()).unwrap();
+        assert_eq!(next(), "ring first");
+        assert_eq!(next(), "silence");
+        assert_eq!(next(), "stop cancelled");
         assert_eq!(next(), "ring first");
         assert_eq!(next(), "ring second");
         assert!(service.dismiss_active(&first.id, 100_001).is_some());

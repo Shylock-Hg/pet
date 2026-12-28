@@ -77,16 +77,17 @@ impl AlertCenter {
 
     /// Expiry is independent of reads and never counts as a confirmation.
     pub fn prune(&mut self, now_ms: u64) {
-        if let Some(since) = &mut self.paused_at_ms {
-            // Every insertion advances the clock first, so only alerts that
-            // were already queued receive this interval. API deadlines show
-            // when the alert would expire if resumed now.
-            let elapsed = now_ms.saturating_sub(*since);
+        if let Some(paused_at) = &mut self.paused_at_ms {
+            // Requests take timestamps before acquiring the queue lock, so
+            // time can move backwards. Preserve both the age and remaining
+            // TTL at the previous pause time when projecting deadlines.
             for entry in &mut self.queued {
-                entry.display_start_ms = entry.display_start_ms.saturating_add(elapsed);
-                entry.alert.expires_at_ms = entry.alert.expires_at_ms.saturating_add(elapsed);
+                let age = paused_at.saturating_sub(entry.display_start_ms);
+                let remaining = entry.alert.expires_at_ms.saturating_sub(*paused_at);
+                entry.display_start_ms = now_ms.saturating_sub(age);
+                entry.alert.expires_at_ms = now_ms.saturating_add(remaining);
             }
-            *since = (*since).max(now_ms);
+            *paused_at = now_ms;
             return;
         }
         let expired: Vec<_> = self
@@ -166,6 +167,13 @@ impl AlertCenter {
 mod tests {
     use super::*;
 
+    fn short_alert(title: &str) -> AlertRequest {
+        AlertRequest {
+            ttl_seconds: Some(1),
+            ..AlertRequest::info(title, "")
+        }
+    }
+
     #[test]
     fn center_expires_and_dismisses_without_leaking_queue() {
         let mut center = AlertCenter::new();
@@ -183,14 +191,10 @@ mod tests {
     #[test]
     fn pause_freezes_remaining_time_and_preserves_receipt_times() {
         let mut center = AlertCenter::new();
-        let short = |title| AlertRequest {
-            ttl_seconds: Some(1),
-            ..AlertRequest::info(title, "")
-        };
-        let expired = center.push(short("expired"), 0).unwrap();
-        let first = center.push(short("first"), 500).unwrap();
+        let expired = center.push(short_alert("expired"), 0).unwrap();
+        let first = center.push(short_alert("first"), 500).unwrap();
         center.set_paused(true, 1_000);
-        let second = center.push(short("second"), 60_000).unwrap();
+        let second = center.push(short_alert("second"), 60_000).unwrap();
         assert!(center.for_display(90_000).is_empty());
         let pending = center.active(120_000);
         assert_eq!(pending[0].expires_at_ms, 120_500);
@@ -216,17 +220,32 @@ mod tests {
     }
 
     #[test]
+    fn out_of_order_requests_preserve_paused_display_time() {
+        let mut center = AlertCenter::new();
+        center.push(short_alert("visible"), 500).unwrap();
+        center.set_paused(true, 1_000);
+
+        // HTTP requests timestamped before taking the lock can arrive after
+        // a later snapshot, as can the desktop's resume action.
+        center.active(5_000);
+        let pending = center.push(short_alert("pending"), 3_000).unwrap();
+        let listed = center.active(6_000);
+        assert_eq!(listed[0].expires_at_ms, 6_500);
+        assert_eq!(listed[1].created_at_ms, pending.created_at_ms);
+        assert_eq!(listed[1].expires_at_ms, 7_000);
+
+        center.set_paused(false, 5_500);
+        let shown = center.for_display(5_500);
+        assert_eq!(shown[0].age_ms(5_500), 500);
+        assert_eq!(shown[0].expires_at_ms, 6_000);
+        assert_eq!(shown[1].age_ms(5_500), 0);
+        assert_eq!(shown[1].expires_at_ms, 6_500);
+    }
+
+    #[test]
     fn dismissals_skip_expired_entries_without_a_prior_read() {
         let mut center = AlertCenter::new();
-        let short = center
-            .push(
-                AlertRequest {
-                    ttl_seconds: Some(1),
-                    ..AlertRequest::info("short", "")
-                },
-                0,
-            )
-            .unwrap();
+        let short = center.push(short_alert("short"), 0).unwrap();
         let live = center.push(AlertRequest::info("live", ""), 1).unwrap();
         let mut by_id = center.clone();
         assert!(by_id.dismiss_one(&short.id, 1_000).is_none());
@@ -241,15 +260,7 @@ mod tests {
         let mut center = AlertCenter::new();
         let live = center.push(AlertRequest::info("live", ""), 0).unwrap();
         for _ in 1..MAX_QUEUED_ALERTS {
-            center
-                .push(
-                    AlertRequest {
-                        ttl_seconds: Some(1),
-                        ..AlertRequest::info("short", "")
-                    },
-                    0,
-                )
-                .unwrap();
+            center.push(short_alert("short"), 0).unwrap();
         }
         center.push(AlertRequest::info("new", ""), 1_001).unwrap();
         assert_eq!(center.queued_count(), 2);
