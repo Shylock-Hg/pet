@@ -796,10 +796,14 @@ impl App {
     ) -> Result<(), String> {
         let expanded = menu.is_some() || !scene.alerts.is_empty();
         let pet_size = self.renderer.desktop_pet_size();
+        let alerts_paused = !self.service.alerts_enabled();
         let (frame, size) = match &self.shell {
-            Shell::Window(..) => (self.renderer.render_desktop_pet(scene), pet_size),
+            Shell::Window(..) => (
+                self.renderer.render_desktop_pet(scene, alerts_paused),
+                pet_size,
+            ),
             Shell::Layer(_) => {
-                let frame = self.renderer.render_desktop(scene, menu);
+                let frame = self.renderer.render_desktop(scene, menu, alerts_paused);
                 // Keep local coordinates stable during a drag.
                 let size = if self.drag.is_some() {
                     self.surface_size

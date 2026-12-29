@@ -9,6 +9,7 @@
 
 mod animation;
 mod menu;
+mod mouth;
 
 use animation::{Animation, Clip};
 use fontdue::{Font, FontSettings};
@@ -193,6 +194,7 @@ struct CachedFrame {
 }
 
 struct PreviousFrame {
+    mouth: (f32, f32),
     pixmap: Pixmap,
     started_ms: u64,
 }
@@ -279,15 +281,20 @@ impl Renderer {
 
     /// Place the animation at the bottom right of the canvas so the desktop
     /// can crop to the sprite and expand up and left for alerts and menus.
-    pub fn render_desktop(&self, scene: &Scene<'_>, menu: Option<&Menu<'_>>) -> Frame {
-        let mut pixmap = self.render_pet(scene, true);
+    pub fn render_desktop(
+        &self,
+        scene: &Scene<'_>,
+        menu: Option<&Menu<'_>>,
+        alerts_paused: bool,
+    ) -> Frame {
+        let mut pixmap = self.desktop_pet(scene, alerts_paused);
         self.draw_controls(&mut pixmap, scene, menu);
         Self::frame(pixmap)
     }
 
     /// Render the desktop animation and controls on separate Wayland surfaces.
-    pub fn render_desktop_pet(&self, scene: &Scene<'_>) -> Frame {
-        Self::frame(self.render_pet(scene, true))
+    pub fn render_desktop_pet(&self, scene: &Scene<'_>, alerts_paused: bool) -> Frame {
+        Self::frame(self.desktop_pet(scene, alerts_paused))
     }
 
     pub fn render_desktop_controls(&self, scene: &Scene<'_>, menu: Option<&Menu<'_>>) -> Frame {
@@ -313,35 +320,33 @@ impl Renderer {
     }
 
     fn render_scene(&self, scene: &Scene<'_>) -> Pixmap {
-        let mut pixmap = self.render_pet(scene, false);
+        let mut pixmap = self.canvas();
+        let transform = Transform::from_scale(self.scale, self.scale);
+        let sprite_transform =
+            transform.post_translate(SPRITE_X * self.scale, SPRITE_Y * self.scale);
+        if !self.draw_sprite_pet(&mut pixmap, scene, sprite_transform, false) {
+            self.draw_vector_pet(&mut pixmap, scene, transform, false);
+        }
+        self.draw_sleep_zs(&mut pixmap, scene);
+        self.draw_nameplate(&mut pixmap, scene.pet, transform);
         self.draw_scene_alert(&mut pixmap, scene);
         pixmap
     }
 
-    fn render_pet(&self, scene: &Scene<'_>, desktop: bool) -> Pixmap {
+    fn desktop_pet(&self, scene: &Scene<'_>, alerts_paused: bool) -> Pixmap {
         let mut pixmap = self.canvas();
         let transform = Transform::from_scale(self.scale, self.scale);
-        if desktop {
-            let (width, height) = self.desktop_pet_size();
-            let x = (self.width() - width) as f32;
-            let y = (self.height() - height) as f32;
-            let sprite_transform = transform.post_translate(x, y);
-            if !self.draw_sprite_pet(&mut pixmap, scene, sprite_transform) {
-                // The procedural pet's ground shadow ends at logical y=340.
-                let vector_transform = transform.post_translate(
-                    x - SPRITE_X * self.scale,
-                    pixmap.height() as f32 - 340.0 * self.scale,
-                );
-                self.draw_vector_pet(&mut pixmap, scene, vector_transform);
-            }
-        } else {
-            let sprite_transform =
-                transform.post_translate(SPRITE_X * self.scale, SPRITE_Y * self.scale);
-            if !self.draw_sprite_pet(&mut pixmap, scene, sprite_transform) {
-                self.draw_vector_pet(&mut pixmap, scene, transform);
-            }
-            self.draw_sleep_zs(&mut pixmap, scene);
-            self.draw_nameplate(&mut pixmap, scene.pet, transform);
+        let (width, height) = self.desktop_pet_size();
+        let x = (self.width() - width) as f32;
+        let y = (self.height() - height) as f32;
+        let sprite_transform = transform.post_translate(x, y);
+        if !self.draw_sprite_pet(&mut pixmap, scene, sprite_transform, alerts_paused) {
+            // The procedural pet's ground shadow ends at logical y=340.
+            let vector_transform = transform.post_translate(
+                x - SPRITE_X * self.scale,
+                pixmap.height() as f32 - 340.0 * self.scale,
+            );
+            self.draw_vector_pet(&mut pixmap, scene, vector_transform, alerts_paused);
         }
         pixmap
     }
@@ -631,6 +636,7 @@ impl Renderer {
         pixmap: &mut Pixmap,
         scene: &Scene<'_>,
         transform: Transform,
+        alerts_paused: bool,
     ) -> bool {
         let Some((animation, index)) = self.scene_animation(scene) else {
             return false;
@@ -654,6 +660,7 @@ impl Renderer {
                 if cached.clip != clip {
                     if let Some(frame) = animation.decode(index) {
                         cached.previous = Some(PreviousFrame {
+                            mouth: mouth::position(cached.clip, cached.index),
                             pixmap: std::mem::replace(&mut cached.pixmap, frame),
                             started_ms: now,
                         });
@@ -676,12 +683,21 @@ impl Renderer {
         let Some(cached) = cache.as_ref() else {
             return false;
         };
+        // Each pose fades in place. Mark it at sprite resolution before
+        // blending and scaling, leaving the cached originals ready for resume.
+        let marked = alerts_paused.then(|| {
+            mouth::marked_sprite(&cached.pixmap, mouth::position(cached.clip, cached.index))
+        });
+        let current = marked.as_ref().unwrap_or(&cached.pixmap);
         let blended = cached.previous.as_ref().and_then(|previous| {
             let elapsed = now.saturating_sub(previous.started_ms);
             let progress = (elapsed as f32 / SPRITE_CROSSFADE_MS as f32).clamp(0.0, 1.0);
-            blend_pixmaps(&previous.pixmap, &cached.pixmap, progress)
+            let marked_previous =
+                alerts_paused.then(|| mouth::marked_sprite(&previous.pixmap, previous.mouth));
+            let from = marked_previous.as_ref().unwrap_or(&previous.pixmap);
+            blend_pixmaps(from, current, progress)
         });
-        let sprite = blended.as_ref().unwrap_or(&cached.pixmap);
+        let sprite = blended.as_ref().unwrap_or(current);
         let paint = PixmapPaint {
             quality: FilterQuality::Bilinear,
             ..PixmapPaint::default()
@@ -738,7 +754,13 @@ impl Renderer {
         Some((animation, animation.frame_index(now, true)))
     }
 
-    fn draw_vector_pet(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, transform: Transform) {
+    fn draw_vector_pet(
+        &self,
+        pixmap: &mut Pixmap,
+        scene: &Scene<'_>,
+        transform: Transform,
+        alerts_paused: bool,
+    ) {
         let pet = scene.pet;
         let mood = pet.mood();
         let alert_present = !scene.alerts.is_empty();
@@ -1002,6 +1024,7 @@ impl Renderer {
 
         // Mouth.
         match mood {
+            _ if alerts_paused => mouth::draw_x(pixmap, (PET_CX, body_cy + 20.0), transform),
             Mood::Sleeping => {
                 if let Some(mouth) = ellipse_path(PET_CX, body_cy + 20.0, 3.0, 4.0) {
                     fill_path(pixmap, &mouth, color(100, 66, 74, 0.8), transform);
@@ -1026,14 +1049,6 @@ impl Renderer {
                 ) {
                     stroke_path(pixmap, &mouth, color(104, 68, 77, 0.9), 2.4, transform);
                 }
-                // Eyebrows.
-                for (sx, dir) in [(PET_CX - 35.0, 1.0), (PET_CX + 35.0, -1.0)] {
-                    if let Some(brow) =
-                        line_path(sx, body_cy - 28.0, sx + dir * 18.0, body_cy - 32.0)
-                    {
-                        stroke_path(pixmap, &brow, color(54, 41, 55, 0.85), 2.6, transform);
-                    }
-                }
             }
             _ => {
                 if let Some(mouth) = arc_path(
@@ -1045,6 +1060,15 @@ impl Renderer {
                     std::f32::consts::PI - 0.22,
                 ) {
                     stroke_path(pixmap, &mouth, color(104, 68, 77, 0.9), 2.4, transform);
+                }
+            }
+        }
+
+        if mood == Mood::Grumpy {
+            // Eyebrows.
+            for (sx, dir) in [(PET_CX - 35.0, 1.0), (PET_CX + 35.0, -1.0)] {
+                if let Some(brow) = line_path(sx, body_cy - 28.0, sx + dir * 18.0, body_cy - 32.0) {
+                    stroke_path(pixmap, &brow, color(54, 41, 55, 0.85), 2.6, transform);
                 }
             }
         }
@@ -1669,6 +1693,7 @@ mod tests {
                         now_ms: 1_000,
                     },
                     None,
+                    false,
                 );
                 let left = (frame.width - size.0) as usize;
                 let top = (frame.height - size.1) as usize;
@@ -1811,6 +1836,130 @@ mod tests {
     }
 
     #[test]
+    fn pausing_marks_only_the_mouth_and_resuming_restores_the_same_frame() {
+        let mut pet = pet();
+        pet.hunger = 80.0; // Exercise the open mouth in the vector fallback.
+        let scene = Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 0,
+        };
+        for scale in [0.5, 1.0, 1.33, 2.0] {
+            let renderer = Renderer::new(scale).unwrap();
+            let plain = renderer.render_desktop_pet(&scene, false);
+            let paused = renderer.render_desktop_pet(&scene, true);
+            assert_eq!(paused, renderer.render_desktop(&scene, None, true));
+            assert_eq!(plain, renderer.render_desktop(&scene, None, false));
+
+            let (x, y) = if Animation::load(Clip::Idle).is_some() {
+                (193.0, 221.0)
+            } else {
+                // The desktop moves the vector pet right 30 and down 20.
+                (PET_CX + 30.0, PET_CY + 40.0)
+            };
+            let mut changed = 0;
+            for (i, (a, b)) in plain
+                .rgba()
+                .chunks_exact(4)
+                .zip(paused.rgba().chunks_exact(4))
+                .enumerate()
+            {
+                if a != b {
+                    let px = (i % plain.width as usize) as f32 / scale;
+                    let py = (i / plain.width as usize) as f32 / scale;
+                    assert!((px - x).abs() <= 12.0 && (py - y).abs() <= 12.0);
+                    changed += 1;
+                }
+            }
+            assert!(changed > 0);
+        }
+    }
+
+    #[test]
+    fn paused_mark_follows_the_yawn_and_cross_fades_back_to_idle() {
+        if Animation::load(Clip::Wake).is_none() || Animation::load(Clip::Idle).is_none() {
+            return;
+        }
+        let renderer = Renderer::new(1.0).unwrap();
+        let mut pet = pet();
+        pet.apply(Action::Wake, 0);
+        let mut scene = Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 6_000,
+        };
+        let marked = |scene: &Scene<'_>, x: usize, y: usize| {
+            let plain = renderer.render_desktop_pet(scene, false);
+            let paused = renderer.render_desktop_pet(scene, true);
+            let i = (y * paused.width as usize + x) * 4;
+            assert_ne!(&plain.pixels[i..i + 4], &paused.pixels[i..i + 4]);
+            paused
+        };
+        let yawn = marked(&scene, 199, 202);
+        scene.now_ms = 10_000;
+        assert_eq!(yawn, marked(&scene, 199, 202));
+        scene.now_ms += SPRITE_CROSSFADE_MS / 2;
+        marked(&scene, 199, 202);
+        marked(&scene, 193, 221);
+        scene.now_ms += SPRITE_CROSSFADE_MS / 2;
+        marked(&scene, 193, 221);
+    }
+
+    #[test]
+    fn paused_feed_to_cuddle_marks_both_mouths_and_resumes_mid_fade() {
+        if Animation::load(Clip::Feed).is_none() || Animation::load(Clip::Cuddle).is_none() {
+            return;
+        }
+        let renderer = Renderer::new(1.0).unwrap();
+        let control = Renderer::new(1.0).unwrap();
+        let mut pet = pet();
+        pet.apply(Action::Feed, 0);
+        let feed = Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 7_950, // Feed frame 95
+        };
+        renderer.render_desktop_pet(&feed, true);
+        control.render_desktop_pet(&feed, false);
+
+        pet.apply(Action::Cuddle, 7_951);
+        let mut scene = Scene {
+            pet: &pet,
+            alerts: &[],
+            now_ms: 7_951,
+        };
+        renderer.render_desktop_pet(&scene, true);
+        control.render_desktop_pet(&scene, false);
+        scene.now_ms += SPRITE_CROSSFADE_MS / 2;
+        let paused = renderer.render_desktop_pet(&scene, true);
+        let plain = control.render_desktop_pet(&scene, false);
+
+        // Feed (131, 154) and Cuddle (133, 113) at desktop offset (60, 108).
+        let mut mouths = [false; 2];
+        for (i, (a, b)) in paused
+            .rgba()
+            .chunks_exact(4)
+            .zip(plain.rgba().chunks_exact(4))
+            .enumerate()
+        {
+            if a == b {
+                continue;
+            }
+            let x = i % paused.width as usize;
+            let y = i / paused.width as usize;
+            if x.abs_diff(191) <= 6 && y.abs_diff(262) <= 6 {
+                mouths[0] = true;
+            } else if x.abs_diff(193) <= 6 && y.abs_diff(221) <= 6 {
+                mouths[1] = true;
+            } else {
+                panic!("mark outside either mouth at ({x}, {y})");
+            }
+        }
+        assert_eq!(mouths, [true, true]);
+        assert_eq!(renderer.render_desktop_pet(&scene, false), plain);
+    }
+
+    #[test]
     fn desktop_redraws_follow_clip_frames_and_cross_fades() {
         if Animation::load(Clip::Idle).is_none() || Animation::load(Clip::Dance).is_none() {
             return;
@@ -1822,7 +1971,7 @@ mod tests {
             alerts: &[],
             now_ms: 1_000,
         };
-        renderer.render_desktop_pet(&scene);
+        renderer.render_desktop_pet(&scene, false);
         scene.now_ms += 83;
         assert!(!renderer.desktop_pet_due(&scene, 1_000));
         scene.now_ms += 1;
@@ -1836,11 +1985,11 @@ mod tests {
             alerts: &[],
             now_ms: 1_111,
         };
-        renderer.render_desktop_pet(&scene);
+        renderer.render_desktop_pet(&scene, false);
         scene.now_ms += 33;
         assert!(renderer.desktop_pet_due(&scene, 1_111));
         scene.now_ms = 1_111 + SPRITE_CROSSFADE_MS;
-        renderer.render_desktop_pet(&scene);
+        renderer.render_desktop_pet(&scene, false);
         scene.now_ms = 1_111 + 249;
         assert!(!renderer.desktop_pet_due(&scene, 1_111 + SPRITE_CROSSFADE_MS));
         scene.now_ms += 1;
@@ -1855,11 +2004,11 @@ mod tests {
             alerts: &[alert("Hello", "")],
             now_ms: 0,
         };
-        renderer.render_desktop(&scene, None);
+        renderer.render_desktop(&scene, None, false);
         scene.now_ms = 33;
         assert!(renderer.desktop_controls_due(&scene, 0));
         scene.now_ms = 179;
-        renderer.render_desktop(&scene, None);
+        renderer.render_desktop(&scene, None, false);
         scene.now_ms += 33;
         assert!(renderer.desktop_controls_due(&scene, 179));
         scene.now_ms = 500;
@@ -2084,7 +2233,7 @@ mod tests {
         menu.hovered = renderer.menu_hit(&menu, center, y + height / 2.0);
         assert_eq!(menu.hovered, Some(1));
         let popup = renderer.render_desktop_controls(&scene, Some(&menu));
-        let overlay = renderer.render_desktop(&scene, Some(&menu));
+        let overlay = renderer.render_desktop(&scene, Some(&menu), false);
         assert_eq!(popup.rgba()[3], 0);
         let stride = popup.width as usize;
         let idle = idle.argb_words();

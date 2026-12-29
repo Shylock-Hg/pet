@@ -91,7 +91,8 @@ double-click to feed. Click a bubble to dismiss it, and right-click for the
 [action menu](docs/action-menu.png). Use *Quit pet* to close the overlay.
 It never captures keyboard input.
 
-Choose **Disable alerts** to hide bubbles and stop ringing. While paused,
+Choose **Disable alerts** to hide bubbles and stop ringing. A small X appears
+over the pet’s mouth while alerts are paused.
 `petctl alerts` still lists pending alerts and **Dismiss all alerts** clears
 them. The queue holds the newest 32 alerts.
 
