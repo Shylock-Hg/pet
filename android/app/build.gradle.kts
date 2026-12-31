@@ -10,8 +10,8 @@ android {
         applicationId = "me.shylock.pet"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.2"
+        versionCode = 3
+        versionName = "0.1.3"
         ndk {
             // Build with scripts/build-android.sh (cargo-ndk); Gradle packages
             // the resulting libraries from src/main/jniLibs.
