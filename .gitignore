@@ -2,6 +2,7 @@
 /android/.gradle
 /android/build
 /android/app/build
+/android/app/src/main/jniLibs/*/*.so
 /android/local.properties
 /android/.idea
 *.iml

@@ -512,15 +512,46 @@ under CC BY-NC-SA 4.0, are not part of the MIT-licensed source tree, and are
 published through the package registry; see
 [`pet-render/assets/gpt/NOTICE.md`](pet-render/assets/gpt/NOTICE.md).
 
-## Publishing pet-alert
+## Publishing a release
 
-The Forgejo release workflow publishes only the standalone `pet-alert` crate.
+Pushing one `vX.Y.Z` tag starts both Forgejo workflows. `Publish Android APK`
+uploads a signed APK and SHA-256 checksum to **Releases**. `Publish pet-alert`
+publishes the standalone crate to crates.io. Protect `v*` tags so only trusted
+maintainers can create them. Configure the Actions secrets below before tagging.
+
+1. Set `workspace.package.version` in `Cargo.toml` and refresh `Cargo.lock`.
+2. Set `versionName` in [`android/app/build.gradle.kts`](android/app/build.gradle.kts)
+   to the same version and increment `versionCode`.
+3. Commit all three files together. Tag that commit with `v` followed by the
+   shared version. For example, when both versions are `0.1.3`, run
+
+   ```sh
+   git tag v0.1.3
+   git push origin v0.1.3
+   ```
+
+### Publishing Android
+
+The APK supports Android 8.0 or later on `arm64-v8a` and `x86_64`. Keep a
+secure backup of the signing key. Updates must use the same key.
+
+| Secret | Value |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded release keystore, e.g. the output of `base64 -w 0 pet-release.jks` on Linux |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Signing key alias |
+| `ANDROID_KEY_PASSWORD` | Signing key password (may be the same as the keystore password) |
+
+The job checks the APK version against the tag, both native libraries and
+ZIP alignment before signing. It verifies the signature before uploading
+with the workflow's repository token. After downloading both files, run
+`sha256sum -c pet-android-0.1.3.apk.sha256` to check the example release.
+
+### Publishing pet-alert
+
 Set the `CRATES_TOKEN` Actions secret to a crates.io token with
 permission to publish `pet-alert`, including new crate creation on first use.
 
-Update `workspace.package.version` in `Cargo.toml` and commit the refreshed
-`Cargo.lock`. Tag that commit with `v` followed by the exact version and push
-the tag, for example `git tag v0.1.2 && git push origin v0.1.2`. The job checks
-the tag, tests both feature configurations and verifies the package before
-uploading. Once published, senders can use `pet-alert = "0.1.2"` in place of
-the Git dependency above.
+The job checks the tag against the workspace version, tests both feature
+configurations and verifies the package before uploading. Once published,
+senders can use `pet-alert = "0.1.3"` in place of the Git dependency above.

@@ -1,0 +1,101 @@
+name: Publish Android APK
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish-android:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check Android release tag
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        shell: bash
+        run: |
+          set -eu
+          if [[ ! "$RELEASE_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a vX.Y.Z tag" >&2
+            exit 1
+          fi
+          echo "ANDROID_VERSION=${RELEASE_REF#refs/tags/v}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: https://github.com/android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;34.0.0 build-tools;35.0.0 ndk;27.2.12479018'
+
+      - name: Install Rust and cargo-ndk
+        run: |
+          set -eu
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android,x86_64-linux-android
+          cargo +stable install --locked cargo-ndk --version 4.1.2
+
+      - name: Build and check the release APK
+        run: |
+          set -eu
+          export RUSTUP_TOOLCHAIN=stable
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          ./scripts/build-android.sh aarch64-linux-android
+          ./scripts/build-android.sh x86_64-linux-android
+          ./android/gradlew -p android --no-daemon :app:assembleRelease
+
+          apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if ! "$tools/aapt" dump badging "$apk" | grep -F "versionName='$ANDROID_VERSION'"; then
+            echo "Expected APK versionName $ANDROID_VERSION for this tag" >&2
+            exit 1
+          fi
+          for abi in arm64-v8a x86_64; do
+            unzip -t "$apk" "lib/$abi/libpet_android.so"
+          done
+          "$tools/zipalign" -c -P 16 4 "$apk"
+
+      - name: Sign and verify the APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -eu
+          : "${ANDROID_KEYSTORE_BASE64:?Missing Android release keystore}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing keystore password}"
+          : "${ANDROID_KEY_ALIAS:?Missing key alias}"
+          : "${ANDROID_KEY_PASSWORD:?Missing key password}"
+          keystore=$(mktemp)
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          name="pet-android-$ANDROID_VERSION.apk"
+          mkdir -p dist/release
+          "$signer" sign --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --v4-signing-enabled false --out "dist/release/$name" \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+          cd dist/release
+          "$signer" verify --verbose "$name"
+          sha256sum "$name" > "$name.sha256"
+
+      - name: Publish the APK and checksum on Forgejo
+        uses: https://data.forgejo.org/actions/forgejo-release@98265452477dafb3f0f27ba9c462c90b18cb44fd # v2.13.4
+        with:
+          direction: upload
+          url: ${{ github.server_url }}
+          release-dir: dist/release
+          release-notes: Android 8.0 or later (arm64-v8a and x86_64).

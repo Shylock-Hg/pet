@@ -14,6 +14,6 @@ if ! command -v cargo-ndk >/dev/null 2>&1; then
   exit 1
 fi
 cd "$ROOT"
-cargo ndk -t "$TARGET" -p "$API" -o android/app/src/main/jniLibs build --release -p pet-android
+cargo ndk -t "$TARGET" --platform "$API" -o android/app/src/main/jniLibs build --release --locked -p pet-android
 echo "Packaged $TARGET into android/app/src/main/jniLibs/$ABI"
 echo "Now run: cd android && ./gradlew assembleDebug"
